@@ -44,47 +44,63 @@ enum Eyes {
 
     static func unavailableReason() async -> String {
         switch await probe() {
-        case .success: return "available"
+        case .success(true): return "available"
+        case .success(false): return "fm probe failed (exit non-zero)"
         case .failure(let error): return error.description
         }
     }
 
     private static func probe() async -> Result<Bool, EyesError> {
         if let cached = await cache.result { return cached }
+        // `fm models` is the definitive probe: exits non-zero with the license
+        // nag until `sudo fm license` is accepted, and lists the on-device
+        // model once it is.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/fm")
-        process.arguments = ["--version"]
+        process.arguments = ["models"]
+        let outPipe = Pipe()
         let errPipe = Pipe()
+        process.standardOutput = outPipe
         process.standardError = errPipe
-        process.standardOutput = Pipe()
         do {
             try process.run()
         } catch {
             return .failure(.unavailable("/usr/bin/fm not found (needs macOS 27+)"))
         }
-        let stderr = await Task.detached {
-            String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        async let outTask = Task.detached {
+            String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         }.value
-        let deadline = Date().addingTimeInterval(5)
+        async let errTask = Task.detached {
+            String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        }.value
+        let deadline = Date().addingTimeInterval(8)
         while process.isRunning && Date() < deadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         if process.isRunning { process.terminate() }
         process.waitUntilExit()
-        let combined = stderr.lowercased()
-        if combined.contains("legal notice") || combined.contains("license") {
+        let combined = ((await outTask) + (await errTask)).lowercased()
+        if combined.contains("legal notice") || combined.contains("you must agree") {
             return .failure(.unavailable("run `sudo fm license` to accept the Foundation Models terms"))
         }
-        return .success(process.terminationStatus == 0)
+        // `fm models` exits 1 even on success — the model list is the signal.
+        return .success(combined.contains("system"))
     }
 
     /// Ask the on-device model a question, optionally about an image.
-    static func ask(_ prompt: String, imagePath: String?, timeout: TimeInterval = 120) async throws -> String {
+    /// `extraArgs` are appended verbatim (e.g. --schema, --tool, --use-case).
+    static func ask(
+        _ prompt: String,
+        imagePath: String?,
+        extraArgs: [String] = [],
+        timeout: TimeInterval = 120
+    ) async throws -> String {
         guard await isAvailable() else {
             throw EyesError.unavailable(await unavailableReason())
         }
         var arguments = ["respond", prompt]
         if let imagePath { arguments += ["--image", imagePath] }
+        arguments += extraArgs
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/fm")
@@ -99,10 +115,10 @@ enum Eyes {
             throw EyesError.failed(error.localizedDescription)
         }
         async let stdoutTask = Task.detached {
-            String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         }.value
         async let stderrTask = Task.detached {
-            String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         }.value
         let deadline = Date().addingTimeInterval(timeout)
         while process.isRunning {
@@ -125,20 +141,72 @@ enum Eyes {
         return stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Display name of the on-device model, e.g. "AFM 3 Core Advanced".
+    static func modelName() async -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/fm")
+        process.arguments = ["models"]
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = Pipe()
+        guard let _ = try? process.run() else { return "unknown" }
+        let output = await Task.detached {
+            String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        }.value
+        let deadline = Date().addingTimeInterval(5)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        // Line like: "  ✓ system (AFM 3 Core Advanced)"
+        for line in output.split(separator: "\n") {
+            if line.contains("system") {
+                if let open = line.firstIndex(of: "("), let close = line.firstIndex(of: ")") {
+                    return String(line[line.index(after: open)..<close])
+                }
+                return "system"
+            }
+        }
+        return "system"
+    }
+
+    /// Structured grounding result from `fm --schema`.
+    struct GroundHit: Sendable {
+        var found: Bool
+        var x: Int
+        var y: Int
+        var confidence: Double
+        var label: String
+    }
+
+    /// fm structured-output schema for grounding (generated shape verified
+    /// against `fm schema object`; inline JSON is accepted by --schema).
+    private static let groundingSchema = """
+    {"type":"object","title":"Grounding","additionalProperties":false,\
+    "properties":{"found":{"type":"boolean"},"x":{"type":"integer"},\
+    "y":{"type":"integer"},"confidence":{"type":"number"},\
+    "label":{"type":"string"}},\
+    "required":["found","x","y","confidence","label"],\
+    "x-order":["found","x","y","confidence","label"]}
+    """
+
     /// Ground a natural-language target to pixel coordinates in `imagePath`.
     /// Returns nil when the model reports the target isn't visible.
-    static func ground(_ target: String, in imagePath: String) async throws -> (x: Int, y: Int, confidence: Double)? {
+    static func ground(_ target: String, in imagePath: String) async throws -> GroundHit? {
         let prompt = """
-        You are a UI grounding model. In the provided screenshot, locate the UI element described as: "\(target)"
-        Reply with ONLY a JSON object, no prose: {"x": <integer pixel x>, "y": <integer pixel y>, "confidence": <0.0-1.0>}
-        If the element is not visible or ambiguous, reply: {"x": null, "y": null, "confidence": 0.0}
+        Locate the UI element described as: "\(target)"
+        x and y are the pixel coordinates of the element's center in the image.
+        Set found=false with x=0, y=0, confidence=0 when the element is not visible.
         """
-        let raw = try await ask(prompt, imagePath: imagePath)
+        let raw = try await ask(prompt, imagePath: imagePath, extraArgs: [
+            "--schema", groundingSchema, "--no-stream", "--greedy",
+        ])
         return parseGrounding(raw)
     }
 
-    /// Lenient JSON extraction — models wrap output in prose or code fences.
-    static func parseGrounding(_ raw: String) -> (x: Int, y: Int, confidence: Double)? {
+    /// Parse the structured `fm --schema` response.
+    static func parseGrounding(_ raw: String) -> GroundHit? {
         guard let start = raw.firstIndex(of: "{"),
               let end = raw.lastIndex(of: "}") else { return nil }
         let jsonText = String(raw[start...end])
@@ -146,9 +214,12 @@ enum Eyes {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        guard let x = obj["x"] as? Int, let y = obj["y"] as? Int else { return nil }
-        let confidence = obj["confidence"] as? Double ?? 0.5
-        guard confidence > 0 else { return nil }
-        return (x, y, confidence)
+        let found = obj["found"] as? Bool ?? false
+        let x = obj["x"] as? Int ?? 0
+        let y = obj["y"] as? Int ?? 0
+        let confidence = obj["confidence"] as? Double ?? 0
+        let label = obj["label"] as? String ?? ""
+        guard found, x > 0, y > 0, confidence > 0 else { return nil }
+        return GroundHit(found: true, x: x, y: y, confidence: confidence, label: label)
     }
 }

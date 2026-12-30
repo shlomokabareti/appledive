@@ -49,12 +49,40 @@ enum Capture {
             ?? pool.first
     }
 
+    /// Downscale a PNG in place to `maxSide` (longest edge, pixels).
+    /// Retina screenshots are ~2 MB; agents and the on-device model both work
+    /// fine at ~1600px. Returns the new pixel size.
+    @discardableResult
+    static func downscale(pngAt path: String, maxSide: Int) -> (Int, Int)? {
+        guard maxSide > 0,
+              let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let longest = max(w, h)
+        guard longest > maxSide else { return (w, h) }
+
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let dest = CGImageDestinationCreateWithURL(
+                  URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil
+              ) else { return nil }
+        CGImageDestinationAddImage(dest, thumb, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (thumb.width, thumb.height)
+    }
+
     /// Capture a screenshot.
     ///
     /// - `app`: scope to that app's key window (window-relative grounding possible).
     /// - `screen`: capture a whole display by index (absolute coordinates).
     /// - neither: the primary display.
-    static func screenshot(app: String?, screen: Int?) async throws -> Shot {
+    /// - `maxSide`: downscale longest edge to this many pixels (0 = full res).
+    static func screenshot(app: String?, screen: Int?, maxSide: Int = 1600) async throws -> Shot {
         let path = NSTemporaryDirectory() + "appledive-\(UUID().uuidString).png"
         var args = ["screenshot"]
         var windowId: String?
@@ -80,8 +108,11 @@ enum Capture {
 
         _ = try await Desktop.run(args, timeout: 20)
         guard FileManager.default.fileExists(atPath: path),
-              let size = pixelSize(ofPNGAt: path) else {
+              var size = pixelSize(ofPNGAt: path) else {
             throw DesktopError.spawnFailed("screenshot produced no readable PNG at \(path)")
+        }
+        if let scaled = downscale(pngAt: path, maxSide: maxSide) {
+            size = scaled
         }
         return Shot(
             path: path, pixelWidth: size.0, pixelHeight: size.1,

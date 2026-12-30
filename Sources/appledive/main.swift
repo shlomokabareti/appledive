@@ -25,7 +25,7 @@ let server = Server(
 
 await registerTools(on: server)
 
-log("serving on stdio (mode=\(Policy.mode.rawValue))")
+log("serving on stdio (mode=\(Policy.globalMode.rawValue))")
 
 do {
     try await server.start(transport: StdioTransport())

@@ -110,47 +110,75 @@ no args, stdio transport.
 
 ## Tools
 
+**Perception**
+
 | Tool | What it does |
 |---|---|
-| `status` | agent-desktop permissions + fm availability + policy mode |
+| `status` | agent-desktop permissions + fm model + policy + audit path |
 | `windows` | List windows: ids, titles, bounds, focus |
-| `look` | Screenshot (app window or full display) → image + optional on-device answer to `question` |
+| `look` | Screenshot → image + optional on-device answer (`question`). Downscaled to `maxSide` px (default 1600) |
 | `snapshot` | Accessibility tree with `@ref` ids — the cheap path |
 | `find` | Search the AX tree by role/name/text/value |
-| `click` | By `ref` (preferred) **or** by `app`+`target` description → on-device grounding → pixel click |
-| `type` | Text into a `ref`; `submit=true` presses Return |
-| `press` | Key combos (`return`, `cmd+c`, `shift+tab`); dangerous combos need `force=true` |
-| `scroll` | Scroll an element by ref |
-| `open` | Launch an app **without activating it** — no focus theft |
+| `locate` | Ground a description → window-relative point + confidence, **without clicking** |
+| `ocr` | All visible text via on-device Vision OCR, with pixel bounding boxes — deterministic, ~ms, no model |
 | `decide` | Ask the on-device model a question about the screen — private, free |
+
+**Actuation**
+
+| Tool | What it does |
+|---|---|
+| `click` | By `ref`, or `app`+`target` (on-device grounding), or `app`+`x`,`y` (window-relative points). `double`, `button` supported |
+| `type` | Text into a `ref`; `submit=true` presses Return |
+| `press` | Key combos; destructive combos need `force=true` |
+| `scroll` | Scroll an element by ref |
+| `set_value` | Set element value directly via AX — instant, no keystrokes |
+| `select` | Select an option in a list/dropdown |
+| `toggle` | Checkbox/switch: `state` = on/off/omit |
+| `right_click` | Context menu, semantic (headless) |
+| `wait` | Sleep, or wait for text/element/window/surface/event/notification — no polling loops |
+| `drag` | Ref→ref drag; requires `APPLEDIVE_HEADED=1` (physical cursor) |
+| `open` | Launch app (no activate), URL (`open -g`), or file path |
+| `policy` | Show effective consent policy, per-app mode |
 
 ## How pixel grounding works
 
-For canvas/Electron apps with sparse AX trees, `click` with `app`+`target`:
-
-1. `agent-desktop screenshot --app X` → PNG of the window
-2. `fm respond` with the target description + image → `{x, y, confidence}` in pixels
-3. Pixel → window-relative points via actual geometry (pixel width ÷ window
-   bounds width = scale factor; no Retina assumptions)
-4. `agent-desktop mouse-click --window-id w-N --window-xy x,y` — headless,
-   doesn't raise the window or move the pointer
+`fm respond --schema` returns structured `{found, x, y, confidence, label}` —
+no prompt parsing. Pixel → window-relative points via actual geometry
+(scaled pixel width ÷ window bounds width = scale; no Retina assumptions),
+then `agent-desktop mouse-click --window-id w-N --window-xy x,y` — headless,
+doesn't raise the window or move the pointer.
 
 ## Policy & safety
 
-- **Headless always.** appledive never passes `--headed` to agent-desktop.
-  Shlomo keeps his keyboard, mouse, cursor, and focus.
-- `APPLEDIVE_MODE=readonly` disables every mutating tool.
+- **Headless always.** appledive never passes `--headed` unless
+  `APPLEDIVE_HEADED=1` is set explicitly (enables `drag`).
+- **Consent config** — `~/.config/appledive/policy.json`:
+
+```json
+{
+  "mode": "act",
+  "allowApps": ["Safari", "Rex"],
+  "denyApps": ["1Password"],
+  "readonlyApps": ["Mail"],
+  "auditLog": "~/.local/state/appledive/audit.jsonl"
+}
+```
+
+  `allowApps` set ⇒ only those apps may be acted on (fail-closed for unknown
+  apps). `denyApps` wins over everything. Ref-scoped actions resolve their app
+  through recorded snapshots, so per-app rules apply to `click @ref` too.
+
+- **Audit log** — every mutating call appends a JSONL record
+  (timestamp, tool, app, detail, outcome) to `~/.local/state/appledive/audit.jsonl`.
 - Destructive key combos (`cmd+q`, `cmd+shift+q`, empty-trash chords) require
   `force=true`.
-- All agent-desktop calls run under the `appledive` session namespace.
-- Consent is env-level in v0. Per-app allowlists and MCP elicitation are the
-  roadmap — see below.
 
 Env vars:
 
 | Var | Default | Meaning |
 |---|---|---|
-| `APPLEDIVE_MODE` | `act` | `readonly` disables click/type/press/scroll/open |
+| `APPLEDIVE_MODE` | config/`act` | `readonly` disables all mutations |
+| `APPLEDIVE_HEADED` | unset | `1` enables physical-input tools (`drag`) |
 | `APPLEDIVE_AD_BIN` | auto-detect | Override agent-desktop binary path |
 
 ## Development
@@ -174,14 +202,15 @@ Smoke test over stdio (JSON-RPC, newline-delimited):
 
 - **Native FoundationModels** — the CLT SDK (26.5) predates macOS 27's image
   prompt API. When the toolchain ships it, `Eyes` swaps `fm` subprocess for
-  `LanguageModelSession` + `@Generable` structured output behind the same
-  interface.
+  `LanguageModelSession` + `@Generable` behind the same interface.
 - **Native AX + ScreenCaptureKit** — drop the agent-desktop dependency once
   the semantics are proven.
-- **Consent layer** — per-app allowlists, per-agent permissions (read-only vs
-  act), MCP elicitation for risky steps, live "who's connected" surface.
-- **Screenshot downscale** — retina PNGs are ~2 MB base64; offer a scaled
-  variant for token-friendly `look`.
+- **Consent v2** — MCP elicitation prompts for risky steps (the localdive
+  pattern), per-agent identity/permissions, live "who's connected" surface.
+- **`fm serve`** — persistent Chat-Completions endpoint to amortize model
+  cold-start across calls.
+- **Drag via AX** — `AXUIElement` drag actions where apps support them,
+  avoiding `--headed` entirely.
 
 ## License
 

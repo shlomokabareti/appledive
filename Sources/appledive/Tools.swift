@@ -19,6 +19,32 @@ private func jsonText(_ value: Any) -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+/// Run a mutating tool body and append an audit record either way.
+private func audited(
+    _ tool: String,
+    app: String?,
+    detail: String,
+    _ body: () async throws -> CallTool.Result
+) async throws -> CallTool.Result {
+    do {
+        let result = try await body()
+        Policy.audit(tool: tool, app: app, detail: detail, outcome: "ok")
+        return result
+    } catch {
+        Policy.audit(tool: tool, app: app, detail: detail, outcome: "error: \(error.localizedDescription)")
+        throw error
+    }
+}
+
+/// Record a snapshot's app against its id so ref-scoped actions can be
+/// checked against per-app policy later.
+private func recordSnapshot(_ data: Any?) async {
+    guard let dict = data as? [String: Any],
+          let sid = dict["snapshot_id"] as? String,
+          let app = dict["app"] as? String else { return }
+    await Policy.RefIndex.shared.record(snapshotId: sid, app: app)
+}
+
 // MARK: - Argument types
 
 private struct EmptyArgs: Decodable, Sendable {}
@@ -27,6 +53,7 @@ private struct LookArgs: Decodable, Sendable {
     var app: String?
     var screen: Int?
     var question: String?
+    var maxSide: Int?
 }
 
 private struct SnapshotArgs: Decodable, Sendable {
@@ -43,11 +70,28 @@ private struct FindArgs: Decodable, Sendable {
     var exact: Bool?
 }
 
+private struct LocateArgs: Decodable, Sendable {
+    var app: String
+    var target: String
+    var maxSide: Int?
+}
+
+private struct OcrArgs: Decodable, Sendable {
+    var app: String?
+    var screen: Int?
+    var query: String?
+    var maxSide: Int?
+}
+
 private struct ClickArgs: Decodable, Sendable {
     var ref: String?
     var app: String?
     var target: String?
+    var x: Double?
+    var y: Double?
     var button: String?
+    var double: Bool?
+    var maxSide: Int?
 }
 
 private struct TypeArgs: Decodable, Sendable {
@@ -69,8 +113,45 @@ private struct ScrollArgs: Decodable, Sendable {
     var amount: Int?
 }
 
+private struct RefValueArgs: Decodable, Sendable {
+    var ref: String
+    var value: String
+}
+
+private struct ToggleArgs: Decodable, Sendable {
+    var ref: String
+    var state: String?
+}
+
+private struct RefArgs: Decodable, Sendable {
+    var ref: String
+}
+
+private struct WaitArgs: Decodable, Sendable {
+    var ms: Int?
+    var text: String?
+    var app: String?
+    var element: String?
+    var window: String?
+    var surface: String?
+    var event: String?
+    var menu: Bool?
+    var menuClosed: Bool?
+    var notification: Bool?
+    var predicate: String?
+    var value: String?
+    var windowId: String?
+}
+
+private struct DragArgs: Decodable, Sendable {
+    var fromRef: String?
+    var toRef: String?
+}
+
 private struct OpenArgs: Decodable, Sendable {
-    var app: String
+    var app: String?
+    var url: String?
+    var path: String?
     var arguments: [String]?
 }
 
@@ -78,6 +159,11 @@ private struct DecideArgs: Decodable, Sendable {
     var question: String
     var app: String?
     var screen: Int?
+    var maxSide: Int?
+}
+
+private struct PolicyArgs: Decodable, Sendable {
+    var app: String?
 }
 
 // MARK: - Schema helpers
@@ -99,36 +185,69 @@ private func schema(_ properties: [String: Value], required: [String] = []) -> V
     return .object(obj)
 }
 
-private func emptySchema() -> Value {
-    schema([:])
+private func emptySchema() -> Value { schema([:]) }
+
+private let refProp = prop("string", "Qualified ref like @s1abc:e12 (from snapshot/find)")
+private let appProp = prop("string", "Application name (e.g. \"Safari\")")
+private let maxSideProp = prop("integer", "Downscale longest edge to N pixels (default 1600, 0 = full res)")
+
+// MARK: - Shared flows
+
+/// Screenshot `app`'s window, ground `target` on-device, return hit in
+/// window-relative points. Throws typed errors the tools surface to agents.
+private func groundInAppWindow(
+    app: String,
+    target: String,
+    maxSide: Int = 1600
+) async throws -> (shot: Capture.Shot, hit: Eyes.GroundHit, rx: Double, ry: Double) {
+    let shot = try await Capture.screenshot(app: app, screen: nil, maxSide: maxSide)
+    guard shot.windowId != nil, shot.windowWidth > 0 else {
+        try? FileManager.default.removeItem(atPath: shot.path)
+        throw PolicyError.dangerous("no capturable window for \(app) — use snapshot + ref instead")
+    }
+    guard let hit = try await Eyes.ground(target, in: shot.path) else {
+        try? FileManager.default.removeItem(atPath: shot.path)
+        throw Eyes.EyesError.badResponse("on-device model could not locate \"\(target)\" in the \(app) window")
+    }
+    let (rx, ry) = Capture.windowRelativePoint(x: Double(hit.x), y: Double(hit.y), in: shot)
+    return (shot, hit, rx, ry)
 }
 
 // MARK: - Registration
 
 func registerTools(on server: Server) async {
+
+    // MARK: read-only primitives
+
     await server.addTool(
         Tool(
             name: "status",
-            description: "Health check: agent-desktop permissions/session plus on-device model (fm) availability and the current policy mode.",
+            description: "Health check: agent-desktop permissions/session, on-device model (fm) availability + model name, policy mode, audit log path.",
             inputSchema: emptySchema()
         ),
         arguments: EmptyArgs.self
     ) { _, _ in
         let ad = try await Desktop.json(["status"], timeout: 10)
         let adData = ad["data"] ?? ad
-        let fmReason = await Eyes.isAvailable() ? "available" : await Eyes.unavailableReason()
+        let fmOK = await Eyes.isAvailable()
+        let fmLine = fmOK ? "available (\(await Eyes.modelName()))" : await Eyes.unavailableReason()
+        let cfg = Policy.loadConfig()
         return ok("""
         agent-desktop: \(jsonText(adData))
 
-        eyes (Apple fm / Foundation Models): \(fmReason)
-        mode: \(Policy.mode.rawValue)
+        eyes (fm / Foundation Models): \(fmLine)
+        policy: global=\(Policy.globalMode.rawValue), headed=\(Policy.headedEnabled), \
+        allowApps=\(cfg.allowApps?.joined(separator: ",") ?? "*"), \
+        denyApps=\(cfg.denyApps?.joined(separator: ",") ?? "-"), \
+        readonlyApps=\(cfg.readonlyApps?.joined(separator: ",") ?? "-")
+        config: \(Policy.configURL.path)
         """)
     }
 
     await server.addTool(
         Tool(
             name: "windows",
-            description: "List visible application windows with ids, titles, bounds (points) and focus state. Use the id with window-scoped actions.",
+            description: "List application windows with ids, titles, bounds (points), focus and visibility.",
             inputSchema: emptySchema()
         ),
         arguments: EmptyArgs.self
@@ -140,25 +259,32 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "look",
-            description: "Screenshot the screen or one app's window and return it as an image. Optionally pass `question` to get an on-device (private, free) answer about what is shown.",
+            description: "Screenshot the screen or one app's window; returns the image plus optional on-device answer to `question`. Images are downscaled to maxSide px (default 1600) — coordinates in the image map to window points via the reported scale.",
             inputSchema: schema([
-                "app": prop("string", "Application name to capture (e.g. \"Safari\"). Omit for full screen."),
-                "screen": prop("integer", "Display index from list-displays (0 = primary). Ignored when app is set."),
+                "app": appProp,
+                "screen": prop("integer", "Display index (0 = primary). Ignored when app is set."),
                 "question": prop("string", "Optional question about the screenshot, answered on-device."),
+                "maxSide": maxSideProp,
             ])
         ),
         arguments: LookArgs.self
     ) { args, _ in
-        let shot = try await Capture.screenshot(app: args.app, screen: args.screen)
+        let shot = try await Capture.screenshot(
+            app: args.app, screen: args.screen, maxSide: args.maxSide ?? 1600
+        )
         defer { try? FileManager.default.removeItem(atPath: shot.path) }
 
         guard let png = try? Data(contentsOf: URL(fileURLWithPath: shot.path)) else {
             return fail("screenshot file unreadable: \(shot.path)")
         }
 
-        var notes: [String] = []
+        var notes = ["image: \(shot.pixelWidth)x\(shot.pixelHeight) px"]
         if let app = args.app {
             notes.append("window: \(shot.windowTitle ?? app) (\(shot.windowId ?? "no-id"))")
+            if shot.windowWidth > 0 {
+                let s = Capture.scale(of: shot)
+                notes.append("window bounds: \(Int(shot.windowWidth))x\(Int(shot.windowHeight)) pt — image px ÷ \(String(format: "%.3f", s)) = window-relative points")
+            }
         } else {
             notes.append("full display capture")
         }
@@ -184,12 +310,13 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "snapshot",
-            description: "Accessibility tree of an app's window with @ref ids (@sXXXX:eN). Use refs with click/type/scroll — much cheaper and more reliable than pixels.",
-            inputSchema: schema(["app": prop("string", "Application name (e.g. \"Safari\")")], required: ["app"])
+            description: "Accessibility tree of an app's window with @ref ids (@sXXXX:eN). Use refs with click/type/scroll/set_value — cheaper and more reliable than pixels.",
+            inputSchema: schema(["app": appProp], required: ["app"])
         ),
         arguments: SnapshotArgs.self
     ) { args, _ in
         let data = try await Desktop.data(["snapshot", "-i", "--app", args.app], timeout: 45)
+        await recordSnapshot(data)
         return ok(data.map(jsonText) ?? #"{"error":"empty response"}"#)
     }
 
@@ -198,7 +325,7 @@ func registerTools(on server: Server) async {
             name: "find",
             description: "Search an app's accessibility tree by role, name, text or value. Returns matching elements with refs.",
             inputSchema: schema([
-                "app": prop("string", "Application name"),
+                "app": appProp,
                 "role": prop("string", "Accessibility role: button, textfield, checkbox, link, ..."),
                 "name": prop("string", "Accessible name or label"),
                 "text": prop("string", "Text in name, value, title or description"),
@@ -218,102 +345,211 @@ func registerTools(on server: Server) async {
         if let desc = args.description { cmd += ["--description", desc] }
         if args.exact == true { cmd.append("--exact") }
         let data = try await Desktop.data(cmd, timeout: 30)
+        await recordSnapshot(data)
         return ok(data.map(jsonText) ?? "[]")
     }
 
     await server.addTool(
         Tool(
+            name: "locate",
+            description: "Find a UI element by description and return its position — does NOT click. Returns window-relative points ready for click(x,y) or mouse targeting, plus the on-device model's label and confidence.",
+            inputSchema: schema([
+                "app": appProp,
+                "target": prop("string", "Natural-language description, e.g. \"the blue Sign in button\""),
+                "maxSide": maxSideProp,
+            ], required: ["app", "target"])
+        ),
+        arguments: LocateArgs.self
+    ) { args, _ in
+        let (shot, hit, rx, ry) = try await groundInAppWindow(
+            app: args.app, target: args.target, maxSide: args.maxSide ?? 1600
+        )
+        defer { try? FileManager.default.removeItem(atPath: shot.path) }
+        return ok("""
+        found: \(hit.label.isEmpty ? args.target : hit.label)
+        window-relative point: (\(rx), \(ry))
+        pixel: (\(hit.x), \(hit.y)) in \(shot.pixelWidth)x\(shot.pixelHeight) image
+        confidence: \(hit.confidence)
+        window: \(shot.windowTitle ?? args.app) (\(shot.windowId ?? "no-id"))
+        """)
+    }
+
+    await server.addTool(
+        Tool(
+            name: "ocr",
+            description: "Read all visible text via on-device Vision OCR — deterministic, fast, no model. Returns text lines with pixel bounding boxes. Optional `query` filters lines by substring.",
+            inputSchema: schema([
+                "app": appProp,
+                "screen": prop("integer", "Display index (0 = primary). Ignored when app is set."),
+                "query": prop("string", "Case-insensitive substring filter on recognized text"),
+                "maxSide": maxSideProp,
+            ])
+        ),
+        arguments: OcrArgs.self
+    ) { args, _ in
+        let shot = try await Capture.screenshot(
+            app: args.app, screen: args.screen, maxSide: args.maxSide ?? 1600
+        )
+        defer { try? FileManager.default.removeItem(atPath: shot.path) }
+        let lines = try OCR.recognize(pngAt: shot.path)
+        let filtered = args.query.map { q in
+            lines.filter { $0.text.localizedCaseInsensitiveContains(q) }
+        } ?? lines
+        let payload = filtered.map { line in
+            [
+                "text": line.text,
+                "x": Int(line.x), "y": Int(line.y),
+                "w": Int(line.w), "h": Int(line.h),
+                "confidence": Double(line.confidence),
+            ] as [String: Any]
+        }
+        return ok("""
+        \(filtered.count) of \(lines.count) lines\(args.app.map { " in \($0)" } ?? "")
+        \(jsonText(payload))
+        """)
+    }
+
+    // MARK: actuation primitives
+
+    await server.addTool(
+        Tool(
             name: "click",
             description: """
-            Click something. Two paths:
-            - `ref`: click an accessibility element from snapshot/find (preferred — headless, no focus theft).
-            - `app` + `target`: describe the target in words (e.g. "the blue Sign in button"); appledive screenshots the window, grounds the description on-device via Apple Foundation Models, and clicks the pixel — for canvas/Electron apps with sparse AX trees.
+            Click something. Paths:
+            - `ref`: accessibility element from snapshot/find (preferred — headless, no focus theft).
+            - `app` + `target`: on-device grounding of a description → pixel click (canvas/Electron apps).
+            - `app` + `x` + `y`: window-relative point click (get coords from locate).
+            `double=true` clicks twice. `button` applies to pixel/x,y clicks.
             """,
             inputSchema: schema([
-                "ref": prop("string", "Qualified ref like @s1abc:e12"),
-                "app": prop("string", "Application name (required with target)"),
-                "target": prop("string", "Natural-language description of what to click (required with app)"),
-                "button": prop("string", "Mouse button for pixel clicks: left, right, middle (default left)"),
+                "ref": refProp,
+                "app": appProp,
+                "target": prop("string", "Natural-language description of what to click"),
+                "x": prop("number", "Window-relative x in points (with app)"),
+                "y": prop("number", "Window-relative y in points (with app)"),
+                "button": prop("string", "Mouse button for pixel clicks: left, right, middle"),
+                "double": prop("boolean", "Double-click"),
+                "maxSide": maxSideProp,
             ])
         ),
         arguments: ClickArgs.self
     ) { args, _ in
-        try Policy.requireAct("click")
-
-        if let ref = args.ref {
-            _ = try await Desktop.json(["click", ref], timeout: 15)
-            return ok("clicked \(ref)")
+        // Resolve app for policy: explicit arg, else via ref's snapshot.
+        var policyApp = args.app
+        if policyApp == nil, let ref = args.ref {
+            policyApp = await Policy.app(forRef: ref)
         }
+        let detail = args.ref ?? args.target ?? "(\(args.x ?? 0),\(args.y ?? 0))"
+        return try await audited("click", app: policyApp, detail: detail) {
+            try Policy.requireAct("click", app: policyApp)
 
-        guard let app = args.app, let target = args.target else {
-            return fail("click needs either `ref` or both `app` and `target`")
-        }
+            if let ref = args.ref {
+                let clicks = (args.double == true) ? 2 : 1
+                for _ in 0..<clicks {
+                    _ = try await Desktop.json(["click", ref], timeout: 15)
+                }
+                return ok("clicked \(ref)" + (clicks > 1 ? " x\(clicks)" : ""))
+            }
 
-        let shot = try await Capture.screenshot(app: app, screen: nil)
-        defer { try? FileManager.default.removeItem(atPath: shot.path) }
+            guard let app = args.app else {
+                return fail("click needs `ref`, or `app` + (`target` | `x`+`y`)")
+            }
 
-        guard let windowId = shot.windowId else {
-            return fail("no capturable window found for \(app) — take a snapshot and click by ref instead")
-        }
-        guard shot.windowWidth > 0 else {
-            return fail("window bounds unknown for \(app)")
-        }
+            // Resolve target → (windowId, window-relative point).
+            let windowId: String
+            let rx: Double
+            let ry: Double
+            var hitLabel = ""
+            var hitConf = 0.0
+            var shotPath = ""
+            if let target = args.target {
+                let grounded = try await groundInAppWindow(
+                    app: app, target: target, maxSide: args.maxSide ?? 1600
+                )
+                shotPath = grounded.shot.path
+                guard let wid = grounded.shot.windowId else {
+                    try? FileManager.default.removeItem(atPath: shotPath)
+                    return fail("no capturable window for \(app)")
+                }
+                windowId = wid
+                rx = grounded.rx; ry = grounded.ry
+                hitLabel = grounded.hit.label
+                hitConf = grounded.hit.confidence
+            } else if let x = args.x, let y = args.y {
+                guard let data = try await Desktop.data(["list-windows", "--app", app]) as? [[String: Any]],
+                      let win = Capture.pickWindow(data, app: app),
+                      let wid = win["id"] as? String,
+                      let bounds = win["bounds"] as? [String: Any],
+                      (bounds["width"] as? Double ?? 0) > 0 else {
+                    return fail("no capturable window for \(app) — use snapshot + ref instead")
+                }
+                windowId = wid
+                rx = x; ry = y
+            } else {
+                return fail("with `app`, provide `target` or both `x` and `y`")
+            }
+            defer { if !shotPath.isEmpty { try? FileManager.default.removeItem(atPath: shotPath) } }
 
-        guard let hit = try await Eyes.ground(target, in: shot.path) else {
-            return fail("on-device model could not locate \"\(target)\" in the \(app) window")
+            let button = args.button ?? "left"
+            let count = (args.double == true) ? 2 : 1
+            _ = try await Desktop.json([
+                "mouse-click", "--window-id", windowId,
+                "--window-xy", "\(Int(rx)),\(Int(ry))",
+                "--button", button, "--count", String(count),
+            ], timeout: 15)
+            var msg = "clicked at window-relative (\(Int(rx)), \(Int(ry)))"
+            if !hitLabel.isEmpty { msg += " [\(hitLabel), conf \(hitConf)]" }
+            return ok(msg)
         }
-        let (rx, ry) = Capture.windowRelativePoint(x: Double(hit.x), y: Double(hit.y), in: shot)
-        let button = args.button ?? "left"
-        _ = try await Desktop.json([
-            "mouse-click", "--window-id", windowId,
-            "--window-xy", "\(Int(rx)),\(Int(ry))",
-            "--button", button,
-        ], timeout: 15)
-        return ok("clicked \"\(target)\" at window-relative (\(Int(rx)), \(Int(ry))) px-conf \(hit.confidence)")
     }
 
     await server.addTool(
         Tool(
             name: "type",
-            description: "Type text into an accessibility element by ref (from snapshot/find). Set submit=true to press Return afterwards (pass app so the key reaches the right process).",
+            description: "Type text into an accessibility element by ref. `submit=true` presses Return after (pass `app` to route the key).",
             inputSchema: schema([
-                "ref": prop("string", "Qualified ref like @s1abc:e12"),
+                "ref": refProp,
                 "text": prop("string", "Text to insert"),
                 "submit": prop("boolean", "Press Return after typing"),
-                "app": prop("string", "Application name — used to route the Return key when submit=true"),
+                "app": prop("string", "Application name — routes the Return key when submit=true"),
             ], required: ["ref", "text"])
         ),
         arguments: TypeArgs.self
     ) { args, _ in
-        try Policy.requireAct("type")
-        _ = try await Desktop.json(["type", args.ref, args.text], timeout: 30)
-        if args.submit == true {
-            var pressArgs = ["press", "return"]
-            if let app = args.app { pressArgs += ["--app", app] }
-            _ = try? await Desktop.run(pressArgs, timeout: 10, allowFailure: true)
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("type", app: app, detail: "\(args.ref) ← \(args.text.prefix(120))") {
+            try Policy.requireAct("type", app: app)
+            _ = try await Desktop.json(["type", args.ref, args.text], timeout: 30)
+            if args.submit == true {
+                var pressArgs = ["press", "return"]
+                if let appName = args.app { pressArgs += ["--app", appName] }
+                _ = try? await Desktop.run(pressArgs, timeout: 10, allowFailure: true)
+            }
+            return ok("typed \(args.text.count) chars into \(args.ref)" + (args.submit == true ? " + Return" : ""))
         }
-        return ok("typed \(args.text.count) chars into \(args.ref)" + (args.submit == true ? " + Return" : ""))
     }
 
     await server.addTool(
         Tool(
             name: "press",
-            description: "Send a key combo: return, escape, tab, cmd+c, shift+tab, ... Optionally scoped to an app (keys go to its process without focusing it). Dangerous combos (cmd+q etc.) require force=true.",
+            description: "Send a key combo: return, escape, tab, cmd+c, shift+tab, ... Scoped to an app when given (keys reach its process without focusing it). Destructive combos need force=true.",
             inputSchema: schema([
                 "combo": prop("string", "Key combo, e.g. \"return\", \"escape\", \"cmd+c\", \"shift+tab\""),
-                "app": prop("string", "Application name to receive the keys"),
+                "app": appProp,
                 "force": prop("boolean", "Required for destructive combos like cmd+q"),
             ], required: ["combo"])
         ),
         arguments: PressArgs.self
     ) { args, _ in
-        try Policy.requireAct("press")
-        try Policy.checkCombo(args.combo, force: args.force ?? false)
-        var cmd = ["press", args.combo]
-        if let app = args.app { cmd += ["--app", app] }
-        if args.force == true { cmd.append("--force") }
-        _ = try await Desktop.json(cmd, timeout: 15)
-        return ok("pressed \(args.combo)")
+        return try await audited("press", app: args.app, detail: args.combo) {
+            try Policy.requireAct("press", app: args.app)
+            try Policy.checkCombo(args.combo, force: args.force ?? false)
+            var cmd = ["press", args.combo]
+            if let app = args.app { cmd += ["--app", app] }
+            if args.force == true { cmd.append("--force") }
+            _ = try await Desktop.json(cmd, timeout: 15)
+            return ok("pressed \(args.combo)")
+        }
     }
 
     await server.addTool(
@@ -321,57 +557,267 @@ func registerTools(on server: Server) async {
             name: "scroll",
             description: "Scroll an accessibility element from snapshot/find.",
             inputSchema: schema([
-                "ref": prop("string", "Qualified ref like @s1abc:e12"),
+                "ref": refProp,
                 "direction": prop("string", "up, down, left, right (default down)"),
                 "amount": prop("integer", "Scroll units (default 3)"),
             ], required: ["ref"])
         ),
         arguments: ScrollArgs.self
     ) { args, _ in
-        try Policy.requireAct("scroll")
-        var cmd = ["scroll", args.ref]
-        if let direction = args.direction { cmd += ["--direction", direction] }
-        if let amount = args.amount { cmd += ["--amount", String(amount)] }
-        _ = try await Desktop.json(cmd, timeout: 15)
-        return ok("scrolled \(args.ref)")
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("scroll", app: app, detail: "\(args.ref) \(args.direction ?? "down")") {
+            try Policy.requireAct("scroll", app: app)
+            var cmd = ["scroll", args.ref]
+            if let direction = args.direction { cmd += ["--direction", direction] }
+            if let amount = args.amount { cmd += ["--amount", String(amount)] }
+            _ = try await Desktop.json(cmd, timeout: 15)
+            return ok("scrolled \(args.ref)")
+        }
     }
 
     await server.addTool(
         Tool(
-            name: "open",
-            description: "Launch an application WITHOUT activating it — no focus theft, Shlomo keeps his keyboard and mouse. Optionally pass command-line arguments.",
+            name: "set_value",
+            description: "Set an element's value directly via the accessibility attribute — instant, no keystrokes. Best for text fields, sliders, pickers.",
             inputSchema: schema([
-                "app": prop("string", "Application name or path"),
+                "ref": refProp,
+                "value": prop("string", "Value to set"),
+            ], required: ["ref", "value"])
+        ),
+        arguments: RefValueArgs.self
+    ) { args, _ in
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("set_value", app: app, detail: "\(args.ref) = \(args.value.prefix(120))") {
+            try Policy.requireAct("set_value", app: app)
+            _ = try await Desktop.json(["set-value", args.ref, args.value], timeout: 15)
+            return ok("set \(args.ref) = \(args.value)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "select",
+            description: "Select an option in a list, dropdown or picker by ref.",
+            inputSchema: schema([
+                "ref": refProp,
+                "value": prop("string", "Option to select"),
+            ], required: ["ref", "value"])
+        ),
+        arguments: RefValueArgs.self
+    ) { args, _ in
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("select", app: app, detail: "\(args.ref) → \(args.value)") {
+            try Policy.requireAct("select", app: app)
+            _ = try await Desktop.json(["select", args.ref, args.value], timeout: 15)
+            return ok("selected \(args.value) in \(args.ref)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "toggle",
+            description: "Toggle a checkbox or switch by ref. `state`: \"on\" → check, \"off\" → uncheck, omit → toggle.",
+            inputSchema: schema([
+                "ref": refProp,
+                "state": prop("string", "on | off | omit for toggle"),
+            ], required: ["ref"])
+        ),
+        arguments: ToggleArgs.self
+    ) { args, _ in
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("toggle", app: app, detail: "\(args.ref) \(args.state ?? "toggle")") {
+            try Policy.requireAct("toggle", app: app)
+            let verb: String
+            switch args.state {
+            case "on": verb = "check"
+            case "off": verb = "uncheck"
+            default: verb = "toggle"
+            }
+            _ = try await Desktop.json([verb, args.ref], timeout: 15)
+            return ok("\(verb) \(args.ref)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "right_click",
+            description: "Open an element's context menu semantically (headless — no physical right-click).",
+            inputSchema: schema(["ref": refProp], required: ["ref"])
+        ),
+        arguments: RefArgs.self
+    ) { args, _ in
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("right_click", app: app, detail: args.ref) {
+            try Policy.requireAct("right_click", app: app)
+            _ = try await Desktop.json(["right-click", args.ref], timeout: 15)
+            return ok("right-clicked \(args.ref)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "wait",
+            description: """
+            Wait for UI state instead of polling. Modes (pick one):
+            - `ms`: plain sleep
+            - `text`: text appears in an app's AX tree
+            - `element`: a ref appears
+            - `window`: a window title appears
+            - `surface`: a popover/sheet/alert/menu surface opens
+            - `event`: lifecycle signal (window-opened, app-launched, focus-changed, ...)
+            """,
+            inputSchema: schema([
+                "ms": prop("integer", "Sleep milliseconds"),
+                "text": prop("string", "Wait until this text appears in the AX tree"),
+                "app": appProp,
+                "element": prop("string", "Wait until this ref appears"),
+                "window": prop("string", "Wait for a window with this title"),
+                "surface": prop("string", "popover | sheet | alert | menu | any"),
+                "event": prop("string", "window-opened | window-closed | app-launched | app-terminated | focus-changed | surface-appeared | surface-dismissed"),
+                "menu": prop("boolean", "Wait until a menu surface is open"),
+                "menuClosed": prop("boolean", "Wait until the menu surface is dismissed"),
+                "notification": prop("boolean", "Wait for a new notification"),
+                "predicate": prop("string", "exists | enabled | visible | actionable | value (with element)"),
+                "value": prop("string", "Expected value for predicate=value"),
+                "windowId": prop("string", "Scope the wait to a window id"),
+            ])
+        ),
+        arguments: WaitArgs.self
+    ) { args, _ in
+        var cmd = ["wait"]
+        var modeCount = 0
+        if let ms = args.ms {
+            cmd.append(String(ms))
+            modeCount += 1
+        }
+        if args.text != nil { cmd += ["--text", args.text!]; modeCount += 1 }
+        if args.element != nil { cmd += ["--element", args.element!]; modeCount += 1 }
+        if args.window != nil { cmd += ["--window", args.window!]; modeCount += 1 }
+        if args.surface != nil { cmd += ["--surface", args.surface!]; modeCount += 1 }
+        if args.event != nil { cmd += ["--event", args.event!]; modeCount += 1 }
+        if args.menu == true { cmd.append("--menu"); modeCount += 1 }
+        if args.menuClosed == true { cmd.append("--menu-closed"); modeCount += 1 }
+        if args.notification == true { cmd.append("--notification"); modeCount += 1 }
+        if args.predicate != nil { cmd += ["--predicate", args.predicate!]; modeCount += 1 }
+        if args.value != nil { cmd += ["--value", args.value!]; modeCount += 1 }
+        if args.windowId != nil { cmd += ["--window-id", args.windowId!]; modeCount += 1 }
+        if modeCount == 0 { return fail("wait needs at least one mode: ms, text, element, window, surface, event, menu, notification, predicate") }
+        if args.ms != nil && modeCount > 1 { return fail("ms (sleep) can't combine with other wait modes") }
+        _ = try await Desktop.json(cmd, timeout: 120)
+        return ok("wait satisfied: \(cmd.dropFirst().joined(separator: " "))")
+    }
+
+    await server.addTool(
+        Tool(
+            name: "drag",
+            description: "Drag from one element ref to another. Requires APPLEDIVE_HEADED=1 — physical drag moves the real cursor.",
+            inputSchema: schema([
+                "fromRef": refProp,
+                "toRef": refProp,
+            ], required: ["fromRef", "toRef"])
+        ),
+        arguments: DragArgs.self
+    ) { args, _ in
+        try Policy.requireHeaded("drag")
+        let fromApp = await Policy.app(forRef: args.fromRef ?? "")
+        let toApp = await Policy.app(forRef: args.toRef ?? "")
+        let app = fromApp ?? toApp
+        return try await audited("drag", app: app, detail: "\(args.fromRef ?? "?") → \(args.toRef ?? "?")") {
+            try Policy.requireAct("drag", app: app)
+            _ = try await Desktop.json(
+                ["drag", "--from", args.fromRef!, "--to", args.toRef!, "--headed"],
+                timeout: 20
+            )
+            return ok("dragged \(args.fromRef!) → \(args.toRef!)")
+        }
+    }
+
+    // MARK: app / system primitives
+
+    await server.addTool(
+        Tool(
+            name: "open",
+            description: "Open an app (no activate — no focus theft), a URL (open -g, background), or a file path. Exactly one target.",
+            inputSchema: schema([
+                "app": appProp,
+                "url": prop("string", "http(s) URL to open in the default browser, backgrounded"),
+                "path": prop("string", "File or folder path to open"),
                 "arguments": prop("array", "Command-line arguments for the app"),
-            ], required: ["app"])
+            ])
         ),
         arguments: OpenArgs.self
     ) { args, _ in
-        try Policy.requireAct("open")
-        var cmd = ["launch", args.app]
-        if let extra = args.arguments {
-            for arg in extra { cmd += ["--arg", arg] }
+        let targets = [args.app, args.url, args.path].compactMap { $0 }.count
+        guard targets == 1 else {
+            return fail("open needs exactly one of: app, url, path")
         }
-        _ = try await Desktop.json(cmd, timeout: 45)
-        return ok("launched \(args.app)")
+        if let url = args.url {
+            return try await audited("open", app: nil, detail: "url \(url)") {
+                try Policy.requireAct("open")
+                _ = try await Desktop.run(["/usr/bin/open", "-g", url], timeout: 15)
+                return ok("opened \(url) in background")
+            }
+        }
+        if let path = args.path {
+            return try await audited("open", app: nil, detail: "path \(path)") {
+                try Policy.requireAct("open")
+                _ = try await Desktop.run(["/usr/bin/open", "-g", path], timeout: 15)
+                return ok("opened \(path) in background")
+            }
+        }
+        let appName = args.app!
+        return try await audited("open", app: appName, detail: "app \(appName)") {
+            try Policy.requireAct("open", app: appName)
+            var cmd = ["launch", appName]
+            if let extra = args.arguments {
+                for arg in extra { cmd += ["--arg", arg] }
+            }
+            _ = try await Desktop.json(cmd, timeout: 45)
+            return ok("launched \(appName)")
+        }
     }
 
     await server.addTool(
         Tool(
             name: "decide",
-            description: "Ask the on-device model a question about what's on screen — cheap typed perception that never leaves the Mac and costs nothing. Use for 'is X visible?', 'what does this dialog say?', 'which tab is active?'.",
+            description: "Ask the on-device model a question about what's on screen — private, free typed perception. Use for 'is X visible?', 'what does this dialog say?', 'which tab is active?'.",
             inputSchema: schema([
                 "question": prop("string", "Question about the screen"),
-                "app": prop("string", "Limit to one app's window"),
+                "app": appProp,
                 "screen": prop("integer", "Display index (default primary)"),
+                "maxSide": maxSideProp,
             ], required: ["question"])
         ),
         arguments: DecideArgs.self
     ) { args, _ in
-        let shot = try await Capture.screenshot(app: args.app, screen: args.screen)
+        let shot = try await Capture.screenshot(
+            app: args.app, screen: args.screen, maxSide: args.maxSide ?? 1600
+        )
         defer { try? FileManager.default.removeItem(atPath: shot.path) }
         let scope = args.app.map { "the \($0) window" } ?? "the screen"
         let answer = try await Eyes.ask("\(args.question) (looking at \(scope))", imagePath: shot.path)
         return ok(answer)
+    }
+
+    await server.addTool(
+        Tool(
+            name: "policy",
+            description: "Show the effective consent policy: mode, per-app rules, headed flag, audit log. Pass `app` to see the effective mode for that app.",
+            inputSchema: schema(["app": appProp])
+        ),
+        arguments: PolicyArgs.self
+    ) { args, _ in
+        let cfg = Policy.loadConfig()
+        let effective = Policy.mode(forApp: args.app)
+        return ok("""
+        global mode: \(Policy.globalMode.rawValue)
+        headed enabled: \(Policy.headedEnabled)
+        \(args.app.map { "effective mode for \($0): \(effective.rawValue)" } ?? "")
+        allowApps: \(cfg.allowApps?.joined(separator: ", ") ?? "* (all)")
+        denyApps: \(cfg.denyApps?.joined(separator: ", ") ?? "-")
+        readonlyApps: \(cfg.readonlyApps?.joined(separator: ", ") ?? "-")
+        dangerous combos (need force=true): \(Policy.dangerousCombos.sorted().joined(separator: ", "))
+        config file: \(Policy.configURL.path)
+        """)
     }
 }
