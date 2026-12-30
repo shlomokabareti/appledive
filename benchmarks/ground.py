@@ -262,42 +262,42 @@ LFMC_ARR_RE = re.compile(r"\[\s*(\d{1,4})\s*,\s*(\d{1,4})"
                          r"(?:\s*,\s*(\d{1,4})\s*,\s*(\d{1,4}))?\s*\]")
 
 
-def lfmc_ground(target, image, base_url, iw=None, ih=None):
-    """LFM3-VL-2B-ComputerUse via llama-server.
+def _image_size(path):
+    import subprocess
+    out = subprocess.run(
+        ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+        capture_output=True, text=True, check=True).stdout
+    w = int([l for l in out.splitlines() if "pixelWidth" in l][0].split()[-1])
+    h = int([l for l in out.splitlines() if "pixelHeight" in l][0].split()[-1])
+    return w, h
 
-    Emits coords normalized 0-1000 (ScreenSpot convention) in whichever of
-    several formats the model picks: {"point":[x,y]}, <points x= y=>,
-    bare [x,y] or bbox [x1,y1,x2,y2], or free-text x=N,y=N in reasoning.
-    Returns (resp_dict_with_x_y_0to1, dt, err)."""
-    import base64
-    import urllib.request
-    b64 = base64.b64encode(open(image, "rb").read()).decode()
-    body = json.dumps({
-        "model": "lfm3cu",
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": LFMC_PROMPT.format(target=target)},
-            {"type": "image_url",
-             "image_url": {"url": "data:image/png;base64," + b64}},
-        ]}],
-        "max_tokens": 1200, "temperature": 0,
-    }).encode()
-    t0 = time.time()
-    req = urllib.request.Request(
-        base_url + "/v1/chat/completions", data=body,
-        headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as r:
-            obj = json.loads(r.read())
-    except Exception as e:
-        return None, time.time() - t0, f"req: {e}"
-    dt = time.time() - t0
-    msg = obj["choices"][0]["message"]
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
 
+def _edge_pad_square(image, size=1024):
+    """Aspect-fit + edge-replicate pad to a square PNG.
+
+    Returns (path, (ox, oy, nw, nh)) — content rect within the `size` canvas,
+    needed to map model coords (canvas space) back to image space."""
+    import hashlib
+    import subprocess
+    src = Path(image)
+    out = Path(tempfile.gettempdir()) / (
+        "edgepad_" + hashlib.md5(f"{src}:{src.stat().st_mtime}".encode()).hexdigest()[:12]
+        + f"_{size}.png")
+    if not out.exists():
+        subprocess.run(
+            ["uv", "run", "--with", "pillow", "python",
+             str(Path(__file__).parent / "edgepad.py"), str(src), str(out), str(size)],
+            check=True, capture_output=True)
+    w, h = _image_size(src)
+    scale = min(size / w, size / h)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    return str(out), ((size - nw) // 2, (size - nh) // 2, nw, nh)
+
+
+def _lfmc_parse(content, reasoning, iw=None, ih=None, geom=None):
+    """First coord pair found in content-then-reasoning text, image-normalized."""
     def norm_pair(a, b):
         x, y = int(a), int(b)
-        # 0-1000 normalized; tolerate pixel coords by rescaling to image dims
         if x > 1000 and iw and x <= iw:
             x = x * 1000 / iw
         if y > 1000 and ih and y <= ih:
@@ -306,28 +306,122 @@ def lfmc_ground(target, image, base_url, iw=None, ih=None):
             return None
         return x / 1000.0, y / 1000.0
 
+    def to_image_space(pair):
+        if pair is None:
+            return None
+        x, y = pair
+        if geom is None:
+            return x, y
+        ox, oy, nw, nh = geom
+        cx = (x * 1024 - ox) / nw
+        cy = (y * 1024 - oy) / nh
+        return min(max(cx, 0.0), 1.0), min(max(cy, 0.0), 1.0)
+
     for text in (content, reasoning):
         m = LFMC_POINT_RE.search(text) or LFMC_TAG_RE.search(text)
         if m:
             pair = norm_pair(m.group(1), m.group(2))
             if pair:
-                return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
+                x, y = to_image_space(pair)
+                return {"found": True, "x": x, "y": y}
         m = LFMC_ARR_RE.search(text)
         if m:
-            if m.group(3) is not None:  # bbox -> center
+            if m.group(3) is not None:
                 cx = (int(m.group(1)) + int(m.group(3))) / 2
                 cy = (int(m.group(2)) + int(m.group(4))) / 2
                 pair = norm_pair(cx, cy)
             else:
                 pair = norm_pair(m.group(1), m.group(2))
             if pair:
-                return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
+                x, y = to_image_space(pair)
+                return {"found": True, "x": x, "y": y}
     m = LFMC_XY_RE.search(reasoning) or LFMC_XY_RE.search(content)
     if m:
         pair = norm_pair(m.group(1), m.group(2))
         if pair:
-            return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
-    return {"found": False}, dt, None
+            x, y = to_image_space(pair)
+            return {"found": True, "x": x, "y": y}
+    return {"found": False}
+
+
+def lfmc_ground(target, image, base_url, iw=None, ih=None, model="lfm3cu",
+                edge_pad=False, stream_early=False):
+    """LFM3-VL-2B-ComputerUse via llama-server (or CoreAI llm-server).
+
+    Emits coords normalized 0-1000 (ScreenSpot convention) in whichever of
+    several formats the model picks: {"point":[x,y]}, <points x= y=>,
+    bare [x,y] or bbox [x1,y1,x2,y2], or free-text x=N,y=N in reasoning.
+    stream_early aborts the SSE stream at the first coord match — for models
+    that deliberate at length in reasoning_content before answering.
+    Returns (resp_dict_with_x_y_0to1, dt, err)."""
+    import base64
+    import urllib.request
+    geom = None
+    if edge_pad:
+        image, geom = _edge_pad_square(image)
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": LFMC_PROMPT.format(target=target)},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64," + b64}},
+        ]}],
+        "max_tokens": 1200, "temperature": 0,
+    }
+    if stream_early:
+        body["stream"] = True
+    t0 = time.time()
+    req = urllib.request.Request(
+        base_url + "/v1/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=300)
+    except Exception as e:
+        return None, time.time() - t0, f"req: {e}"
+
+    if not stream_early:
+        try:
+            obj = json.loads(resp.read())
+        except Exception as e:
+            return None, time.time() - t0, f"req: {e}"
+        dt = time.time() - t0
+        msg = obj["choices"][0]["message"]
+        result = _lfmc_parse(msg.get("content") or "",
+                              msg.get("reasoning_content") or "", iw, ih, geom)
+        return result, dt, None
+
+    # Streamed: accumulate deltas, return at the first coord match.
+    content_parts, reasoning_parts = [], []
+    try:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(delta["reasoning_content"])
+            hit = _lfmc_parse("".join(content_parts), "".join(reasoning_parts),
+                              iw, ih, geom)
+            if hit.get("found"):
+                resp.close()
+                return hit, time.time() - t0, None
+    except Exception as e:
+        return None, time.time() - t0, f"stream: {e}"
+    dt = time.time() - t0
+    result = _lfmc_parse("".join(content_parts), "".join(reasoning_parts),
+                         iw, ih, geom)
+    return result, dt, None
 
 
 def coreai_ground(target, image, base_url, model=None):
@@ -540,6 +634,21 @@ def main():
                     else:
                         cell["found"] = False
                     row["engines"].setdefault("lfmc", {})[str(s)] = cell
+                if "lfmcoreai" in engines:
+                    resp, dt, err = lfmc_ground(
+                        t["name"], img, args.coreai_url, iw, ih,
+                        model=args.coreai_model, edge_pad=True, stream_early=True)
+                    cell = {"engine": "lfmcoreai", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and resp.get("found"):
+                        nx, ny = resp.get("x", 0), resp.get("y", 0)
+                        pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist)
+                    else:
+                        cell["found"] = False
+                    row["engines"].setdefault("lfmcoreai", {})[str(s)] = cell
                 if "coreai" in engines:
                     resp, dt, err = coreai_ground(
                         t["name"], img, args.coreai_url, args.coreai_model)
