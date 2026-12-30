@@ -34,7 +34,8 @@ Serve: `~/Projects/coreai-models/.build/out/Products/Debug/llm-server --model <b
 
 | engine | runtime | 1600px hits | native hits | total | lat_med |
 |---|---|---|---|---|---|
-| lfmcoreai **4bit + Release** | CoreAI .aimodel int4 | 11/15 (73%) | 11/15 (73%) | **22/30** | **~1.8–2.1s** |
+| lfmcoreai **4bit + int4 vision + Release** | CoreAI .aimodel int4 | 13/15 (87%) | 12/15 (80%) | **25/30** | **~1.9–2.3s** |
+| lfmcoreai **4bit + Release** | CoreAI .aimodel int4 | 11/15 (73%) | 11/15 (73%) | 22/30 | ~1.8–2.1s |
 | lfmcoreai 4bit Debug | CoreAI .aimodel int4 | 11/15 (73%) | 11/15 (73%) | 22/30 | ~2.0–2.8s |
 | lfmcoreai **ring** | CoreAI .aimodel f16 | 11/15 (73%) | 10/15 (67%) | 21/30 | ~3.5s |
 | lfmcoreai windowed | CoreAI .aimodel f16 | **13/15 (87%)** | 11/15 (73%) | **24/30** | ~3.7s |
@@ -42,15 +43,22 @@ Serve: `~/Projects/coreai-models/.build/out/Products/Debug/llm-server --model <b
 | coreai qwen3_vl_2b | CoreAI .aimodel | 1/15 (7%) | — | — | 0.56s |
 
 **4-bit is the recommended config**: `--compression 4bit` at export
-(coreai-opt int4 per-block weight-only on the text decoder; vision+embed
-stay f16). Decoder bundle 3.2GB → 928MB; latency ~35–40% better than f16;
-two runs bit-identical (deterministic — misses are the model's own hard
-targets: style 111.7pt, Close 64.4pt, line spacing not-found). Release
-`llm-server` (`swift build -c release`) adds ~5%.
+(coreai-opt int4 per-block weight-only on the text decoder) plus
+`--vision-compression 4bit` for the vision tower (commit 7400e1f).
+Decoder 3.2GB → 928MB, vision 725MB → 115MB (~1.15GB total vs ~4GB f16);
+latency ~35–40% better than f16; Release `llm-server`
+(`swift build -c release`) adds ~5%.
 
-Bundle: `~/.local/share/appledive/models/lfm3-vlm-4bit/lfm3_vl_2b_computeruse`
-(exported to /tmp first — now preserved). Serve on :8084 with the Release
-binary.
+**int4 vision holds up**: 25/30 — the best variant measured. Fixed the
+f16-vision run's `bold`/`line spacing`/`Full Screen` misses; `style` and
+`Close` remain the model's hard targets. Controlled timing (max_tokens=8,
+same screenshot) shows f16 vs int4 vision at identical ~0.59s — the
+workload is decode-bound, so vision quantization's win is the ~600MB
+footprint, not speed.
+
+Bundles: `~/.local/share/appledive/models/lfm3-vlm-4bit-vq/lfm3_vl_2b_computeruse`
+(int4 decoder + int4 vision — recommended), `lfm3-vlm-4bit/` (int4 decoder,
+f16 vision). Serve the vq bundle on :8085 with the Release binary.
 
 Ring vs windowed: per-target distances are **identical on ~10/15
 targets** (bold 20.8, italic 19.4, strikethrough 14.9, …) — the math is
