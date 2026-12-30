@@ -330,6 +330,44 @@ def lfmc_ground(target, image, base_url, iw=None, ih=None):
     return {"found": False}, dt, None
 
 
+def coreai_ground(target, image, base_url, model=None):
+    """Qwen3-VL via Apple's llm-server (CoreAI .aimodel bundle).
+
+    Same OpenAI chat-completions shape as mlx_post; returns parsed JSON
+    with 0-1 coords like mlx_ground."""
+    import base64
+    import urllib.request
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": MLXPROMPT.format(target=target)},
+        {"type": "image_url",
+         "image_url": {"url": "data:image/png;base64," + b64}},
+    ]}]
+    body = json.dumps({
+        "model": model or "qwen3_vl_2b",
+        "messages": messages,
+        "max_tokens": 60, "temperature": 0,
+    }).encode()
+    t0 = time.time()
+    req = urllib.request.Request(
+        base_url + "/v1/chat/completions", data=body,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            obj = json.loads(r.read())
+    except Exception as e:
+        return None, time.time() - t0, f"req: {e}"
+    dt = time.time() - t0
+    content = obj["choices"][0]["message"]["content"]
+    s, e = content.find("{"), content.rfind("}")
+    if s < 0 or e <= s:
+        return None, dt, f"unparseable: {content[:100]}"
+    try:
+        return json.loads(content[s:e + 1]), dt, None
+    except json.JSONDecodeError as ex:
+        return None, dt, f"bad json: {ex}"
+
+
 def uitars_ground(target, image, base_url):
     """UI-TARS-7B-DPO native action grounding; coords are 0-1000 image space.
 
@@ -386,6 +424,8 @@ def main():
     ap.add_argument("--engine", default="ocr,fm")
     ap.add_argument("--mlx-url", default="http://127.0.0.1:8765")
     ap.add_argument("--lfmc-url", default="http://127.0.0.1:8766")
+    ap.add_argument("--coreai-url", default="http://127.0.0.1:8080")
+    ap.add_argument("--coreai-model", default="qwen3_vl_2b")
     ap.add_argument("--tol", type=float, default=8.0)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -500,6 +540,26 @@ def main():
                     else:
                         cell["found"] = False
                     row["engines"].setdefault("lfmc", {})[str(s)] = cell
+                if "coreai" in engines:
+                    resp, dt, err = coreai_ground(
+                        t["name"], img, args.coreai_url, args.coreai_model)
+                    cell = {"engine": "coreai", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and isinstance(resp.get("x"), (int, float)) \
+                            and isinstance(resp.get("y"), (int, float)):
+                        nx, ny = float(resp["x"]), float(resp["y"])
+                        if nx <= 1 and ny <= 1:
+                            pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        else:
+                            pt_x, pt_y = nx * sx, ny * sy
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist,
+                                    raw=resp)
+                    else:
+                        cell["found"] = False
+                        cell["raw"] = str(resp)[:120]
+                    row["engines"].setdefault("coreai", {})[str(s)] = cell
                 if "uitars" in engines:
                     resp, dt, err = uitars_ground(t["name"], img, args.mlx_url)
                     cell = {"engine": "uitars", "latency_s": round(dt, 2)}
@@ -538,7 +598,8 @@ def main():
             print(f"  {t['role']:<12} {t['name'][:36]:<38} "
                   f"ocr[{fmt('ocr')}] lfmc[{fmt('lfmc')}] "
                   f"showui[{fmt('showui')}] "
-                  f"uitars[{fmt('uitars')}] fm[{fmt('fm')}]")
+                  f"uitars[{fmt('uitars')}] coreai[{fmt('coreai')}] "
+                  f"fm[{fmt('fm')}]")
 
     print("\n===== SUMMARY =====")
     for eng in engines:
