@@ -439,7 +439,7 @@ func registerTools(on server: Server) async {
         }
         let detail = args.ref ?? args.target ?? "(\(args.x ?? 0),\(args.y ?? 0))"
         return try await audited("click", app: policyApp, agent: agent, detail: detail) {
-            try Policy.requireAct("click", app: policyApp)
+            try Policy.requireAct("click", app: policyApp, agent: agent)
 
             if let ref = args.ref {
                 let clicks = (args.double == true) ? 2 : 1
@@ -529,7 +529,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("type", app: app, agent: agent, detail: "\(args.ref) ← \(args.text.prefix(120))") {
-            try Policy.requireAct("type", app: app)
+            try Policy.requireAct("type", app: app, agent: agent)
             _ = try await Desktop.json(["type", args.ref, args.text], timeout: 30)
             if args.submit == true {
                 var pressArgs = ["press", "return"]
@@ -554,7 +554,7 @@ func registerTools(on server: Server) async {
     ) { args, ctx in
         let agent = ctx.clientInfo?.name
         return try await audited("press", app: args.app, agent: agent, detail: args.combo) {
-            try Policy.requireAct("press", app: args.app)
+            try Policy.requireAct("press", app: args.app, agent: agent)
             try Policy.checkCombo(args.combo, force: args.force ?? false)
             var cmd = ["press", args.combo]
             if let app = args.app { cmd += ["--app", app] }
@@ -579,7 +579,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("scroll", app: app, agent: agent, detail: "\(args.ref) \(args.direction ?? "down")") {
-            try Policy.requireAct("scroll", app: app)
+            try Policy.requireAct("scroll", app: app, agent: agent)
             var cmd = ["scroll", args.ref]
             if let direction = args.direction { cmd += ["--direction", direction] }
             if let amount = args.amount { cmd += ["--amount", String(amount)] }
@@ -602,7 +602,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("set_value", app: app, agent: agent, detail: "\(args.ref) = \(args.value.prefix(120))") {
-            try Policy.requireAct("set_value", app: app)
+            try Policy.requireAct("set_value", app: app, agent: agent)
             _ = try await Desktop.json(["set-value", args.ref, args.value], timeout: 15)
             return ok("set \(args.ref) = \(args.value)")
         }
@@ -622,7 +622,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("select", app: app, agent: agent, detail: "\(args.ref) → \(args.value)") {
-            try Policy.requireAct("select", app: app)
+            try Policy.requireAct("select", app: app, agent: agent)
             _ = try await Desktop.json(["select", args.ref, args.value], timeout: 15)
             return ok("selected \(args.value) in \(args.ref)")
         }
@@ -642,7 +642,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("toggle", app: app, agent: agent, detail: "\(args.ref) \(args.state ?? "toggle")") {
-            try Policy.requireAct("toggle", app: app)
+            try Policy.requireAct("toggle", app: app, agent: agent)
             let verb: String
             switch args.state {
             case "on": verb = "check"
@@ -665,7 +665,7 @@ func registerTools(on server: Server) async {
         let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
         return try await audited("right_click", app: app, agent: agent, detail: args.ref) {
-            try Policy.requireAct("right_click", app: app)
+            try Policy.requireAct("right_click", app: app, agent: agent)
             _ = try await Desktop.json(["right-click", args.ref], timeout: 15)
             return ok("right-clicked \(args.ref)")
         }
@@ -741,7 +741,7 @@ func registerTools(on server: Server) async {
         let toApp = await Policy.app(forRef: args.toRef ?? "")
         let app = fromApp ?? toApp
         return try await audited("drag", app: app, agent: agent, detail: "\(args.fromRef ?? "?") → \(args.toRef ?? "?")") {
-            try Policy.requireAct("drag", app: app)
+            try Policy.requireAct("drag", app: app, agent: agent)
             _ = try await Desktop.json(
                 ["drag", "--from", args.fromRef!, "--to", args.toRef!, "--headed"],
                 timeout: 20
@@ -772,21 +772,21 @@ func registerTools(on server: Server) async {
         }
         if let url = args.url {
             return try await audited("open", app: nil, agent: agent, detail: "url \(url)") {
-                try Policy.requireAct("open")
+                try Policy.requireAct("open", agent: agent)
                 _ = try await Desktop.run(["/usr/bin/open", "-g", url], timeout: 15)
                 return ok("opened \(url) in background")
             }
         }
         if let path = args.path {
             return try await audited("open", app: nil, agent: agent, detail: "path \(path)") {
-                try Policy.requireAct("open")
+                try Policy.requireAct("open", agent: agent)
                 _ = try await Desktop.run(["/usr/bin/open", "-g", path], timeout: 15)
                 return ok("opened \(path) in background")
             }
         }
         let appName = args.app!
         return try await audited("open", app: appName, agent: agent, detail: "app \(appName)") {
-            try Policy.requireAct("open", app: appName)
+            try Policy.requireAct("open", app: appName, agent: agent)
             var cmd = ["launch", appName]
             if let extra = args.arguments {
                 for arg in extra { cmd += ["--arg", arg] }
@@ -821,13 +821,13 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "policy",
-            description: "Show the effective consent policy: mode, per-app rules, headed flag, audit log. Pass `app` to see the effective mode for that app.",
+            description: "Show the effective consent policy: mode, per-app and per-agent rules, headed flag, audit log. Pass `app` to see the effective mode for that app.",
             inputSchema: schema(["app": appProp])
         ),
         arguments: PolicyArgs.self
-    ) { args, _ in
+    ) { args, ctx in
         let cfg = Policy.loadConfig()
-        let effective = Policy.mode(forApp: args.app)
+        let effective = Policy.mode(forApp: args.app, agent: ctx.clientInfo?.name)
         return ok("""
         global mode: \(Policy.globalMode.rawValue)
         headed enabled: \(Policy.headedEnabled)

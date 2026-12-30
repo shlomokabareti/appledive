@@ -148,7 +148,10 @@ real windows (Safari web content, TextEdit). Results on this machine:
 | Strategy | Located | Hit | Notes |
 |---|---|---|---|
 | AX fuzzy-match | ~all labeled controls | ~100% | instant, returns a `ref` — the primary path |
-| Vision OCR + text match | ~18% of targets | **86%** (6/7) | deterministic, ~0.5s per window |
+| Vision OCR + text match | ~18% of targets | **86%** (6/7) | deterministic, ~0.5s per window; blind to icon-only toolbars |
+| UI-TARS-7B-DPO-4bit (MLX) | 15/15 | **67%** (10/15) TextEdit | specialist GUI model, ~11s/call — opt-in only |
+| Qwen3-VL-2B-4bit (MLX) | most | 17% | generalist VLM, ~2-3s |
+| ShowUI-2B-4bit (MLX) | ~1/15 | ~0% | needs its native prompt format; deprioritized |
 | fm/AFM VLM grounding | **0/38** | 0% | AFM does captioning/OCR-level vision, **not coordinate regression** — schema, normalized coords, and grid-prompting all failed |
 
 Consequences baked into the design:
@@ -162,6 +165,13 @@ Consequences baked into the design:
   itself**: `look` returns the image; frontier multimodal models localize
   far better than AFM. appledive's job is handing them clean pixels +
   deterministic text boxes, which it now does.
+- A **specialist local VLM works**: UI-TARS-7B-DPO-4bit hit 67% on
+  TextEdit toolbar targets (vs 17% for generalist Qwen3-VL-2B, 0% for
+  AFM) — but at ~11s/call it stays an opt-in engine behind `mlx_vlm.server`,
+  never the default. Liquid AI's LFM3-VL-2B-ComputerUse (claims ~90%
+  ScreenSpot_v2, macOS ~95%) is the efficiency candidate to evaluate when
+  local grounding is actually needed — it still requires GPU serving, so
+  Apple's native stack remains the default.
 - Pixel → window-point mapping uses measured geometry (pixel width ÷ window
   bounds width), never Retina assumptions. Headless `mouse-click
   --window-id --window-xy` — no focus theft.
@@ -180,6 +190,10 @@ Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`.
   "allowApps": ["Safari", "Rex"],
   "denyApps": ["1Password"],
   "readonlyApps": ["Mail"],
+  "agents": {
+    "devin-bench": { "mode": "readonly" },
+    "trusted-agent": { "allowApps": ["Safari"] }
+  },
   "auditLog": "~/.local/state/appledive/audit.jsonl"
 }
 ```
@@ -187,6 +201,13 @@ Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`.
   `allowApps` set ⇒ only those apps may be acted on (fail-closed for unknown
   apps). `denyApps` wins over everything. Ref-scoped actions resolve their app
   through recorded snapshots, so per-app rules apply to `click @ref` too.
+
+  **Per-agent rules** (`agents`, keyed by the MCP `clientInfo.name` from the
+  initialize handshake) accept the same fields and can only **tighten**,
+  never loosen: the effective mode is the most restrictive of the global
+  config and the agent's entry. An agent with `allowApps: ["Safari"]` gets
+  readonly everywhere else; an agent with `mode: "readonly"` can't mutate
+  at all — even if the global config says `act`.
 
 - **Audit log** — every mutating call appends a JSONL record
   (timestamp, tool, app, MCP client name, detail, outcome) to
@@ -228,9 +249,14 @@ Smoke test over stdio (JSON-RPC, newline-delimited):
   `LanguageModelSession` + `@Generable` behind the same interface.
 - **Native AX + ScreenCaptureKit** — drop the agent-desktop dependency once
   the semantics are proven.
-- **Consent v2** — per-agent policy (clientInfo is captured; rules don't key
-  on it yet), MCP elicitation prompts for risky steps (the localdive
-  pattern), live "who's connected" surface.
+- **Consent v2 (partial)** — per-agent policy rules shipped (tighten-only,
+  keyed on `clientInfo.name`). Remaining: MCP elicitation prompts for risky
+  steps (the localdive pattern) and a live "who's connected" surface.
+- **Local specialist grounder** — wire an opt-in `mlx_vlm.server` endpoint
+  (UI-TARS-7B-DPO-4bit verified at 67%; evaluate Liquid
+  LFM3-VL-2B-ComputerUse for the efficiency win) as a third locate tier.
+  Only worth it for offline/no-harness use — the CLI agent's own vision
+  beats every local option measured.
 - **Drag via AX** — `AXUIElement` drag actions where apps support them,
   avoiding `--headed` entirely.
 

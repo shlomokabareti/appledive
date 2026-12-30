@@ -1,6 +1,6 @@
 import Foundation
 
-/// Consent + audit policy, v1.
+/// Consent + audit policy, v2.
 ///
 /// Config file: ~/.config/appledive/policy.json (all fields optional):
 /// {
@@ -8,8 +8,15 @@ import Foundation
 ///   "allowApps": ["Safari", ...],      // if set, ONLY these apps may be acted on
 ///   "denyApps":  ["1Password", ...],  // never act here (wins over allowApps)
 ///   "readonlyApps": ["Mail", ...],    // look/snapshot ok, mutations denied
+///   "agents": {                        // per-MCP-client rules (clientInfo.name)
+///     "devin-bench": { "mode": "readonly" },
+///     "other-agent": { "denyApps": ["Safari"] }
+///   },
 ///   "auditLog": "~/.local/state/appledive/audit.jsonl" | false
 /// }
+///
+/// Agent rules can only tighten, never loosen: the effective mode is the
+/// most restrictive of the global config and the matching agent entry.
 ///
 /// Env overrides: APPLEDIVE_MODE=readonly forces global readonly;
 /// APPLEDIVE_HEADED=1 enables headed-only primitives (drag, physical clicks).
@@ -17,11 +24,19 @@ enum Policy {
 
     // MARK: - Config
 
+    struct AgentPolicy: Decodable, Sendable {
+        var mode: String?
+        var allowApps: [String]?
+        var denyApps: [String]?
+        var readonlyApps: [String]?
+    }
+
     struct Config: Decodable, Sendable {
         var mode: String?
         var allowApps: [String]?
         var denyApps: [String]?
         var readonlyApps: [String]?
+        var agents: [String: AgentPolicy]?
         var auditLog: JSONValue?
     }
 
@@ -69,21 +84,26 @@ enum Policy {
         ProcessInfo.processInfo.environment["APPLEDIVE_HEADED"] == "1"
     }
 
-    /// Effective mode for actions targeting `app` (nil = unknown app).
-    /// Fail-closed: when allowApps is configured, unknown apps are readonly.
-    static func mode(forApp app: String?) -> Mode {
-        if globalMode == .readonly { return .readonly }
-        let cfg = loadConfig()
+    /// Evaluate one policy layer for `app`. Fail-closed: when allowApps is
+    /// configured, unknown apps are readonly.
+    private static func evaluate(
+        app: String?,
+        mode: String?,
+        allowApps: [String]?,
+        denyApps: [String]?,
+        readonlyApps: [String]?
+    ) -> Mode {
+        if mode == "readonly" { return .readonly }
         if let app {
             let lowered = app.lowercased()
-            if cfg.denyApps?.contains(where: { $0.lowercased() == lowered }) == true {
+            if denyApps?.contains(where: { $0.lowercased() == lowered }) == true {
                 return .readonly
             }
-            if cfg.readonlyApps?.contains(where: { $0.lowercased() == lowered }) == true {
+            if readonlyApps?.contains(where: { $0.lowercased() == lowered }) == true {
                 return .readonly
             }
         }
-        if let allow = cfg.allowApps {
+        if let allow = allowApps {
             guard let app,
                   allow.contains(where: { $0.lowercased() == app.lowercased() }) else {
                 return .readonly
@@ -92,11 +112,34 @@ enum Policy {
         return .act
     }
 
-    static func requireAct(_ tool: String, app: String? = nil) throws {
-        guard mode(forApp: app) == .act else {
+    /// Agent entry lookup: exact match first, then case-insensitive.
+    private static func agentPolicy(_ name: String?, in cfg: Config) -> AgentPolicy? {
+        guard let name, let agents = cfg.agents else { return nil }
+        if let hit = agents[name] { return hit }
+        let lowered = name.lowercased()
+        return agents.first { $0.key.lowercased() == lowered }?.value
+    }
+
+    /// Effective mode for actions targeting `app` (nil = unknown app) by
+    /// `agent` (MCP clientInfo.name, nil = unidentified). Most restrictive
+    /// of the global config and the agent's own entry wins.
+    static func mode(forApp app: String?, agent: String? = nil) -> Mode {
+        if globalMode == .readonly { return .readonly }
+        let cfg = loadConfig()
+        let global = evaluate(app: app, mode: cfg.mode, allowApps: cfg.allowApps,
+                              denyApps: cfg.denyApps, readonlyApps: cfg.readonlyApps)
+        guard let ap = agentPolicy(agent, in: cfg) else { return global }
+        let perAgent = evaluate(app: app, mode: ap.mode, allowApps: ap.allowApps,
+                                denyApps: ap.denyApps, readonlyApps: ap.readonlyApps)
+        return (global == .readonly || perAgent == .readonly) ? .readonly : .act
+    }
+
+    static func requireAct(_ tool: String, app: String? = nil, agent: String? = nil) throws {
+        let effective = mode(forApp: app, agent: agent)
+        guard effective == .act else {
             let scope = app.map { " in \($0)" } ?? ""
             throw PolicyError.readonly(
-                "appledive policy denies \(tool)\(scope) (mode=\(mode(forApp: app).rawValue)). " +
+                "appledive policy denies \(tool)\(scope) (mode=\(effective.rawValue)). " +
                 "Adjust ~/.config/appledive/policy.json or APPLEDIVE_MODE."
             )
         }

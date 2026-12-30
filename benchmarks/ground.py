@@ -159,6 +159,124 @@ def locate_ocr(target, boxes, iw, ih, sx, sy):
     return cx, cy, best[0], b["text"]
 
 
+MLXPROMPT = (
+    'Locate the "{target}" in this screenshot. '
+    'Reply with ONLY a JSON object {{"x": <0-1 fraction of image width>, '
+    '"y": <0-1 fraction of image height>}} for the element center.'
+)
+UITARSPROMPT = (
+    'You are a GUI agent. You are given a task and a screenshot of a Mac '
+    'application.\nTask: click the {target}.\n'
+    "Output only the action, e.g. click(start_box='(x1,y1)')"
+)
+BOX_RE = re.compile(r"\(?\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)?")
+
+
+def mlx_post(messages, base_url, max_tokens=60, model=None):
+    import urllib.request
+    body = json.dumps({
+        "model": model or "mlx-community/UI-TARS-7B-DPO-4bit",
+        "messages": messages,
+        "max_tokens": max_tokens, "temperature": 0,
+    }).encode()
+    t0 = time.time()
+    req = urllib.request.Request(
+        base_url + "/v1/chat/completions", data=body,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            obj = json.loads(r.read())
+    except Exception as e:
+        return None, time.time() - t0, f"req: {e}"
+    return obj["choices"][0]["message"]["content"], time.time() - t0, None
+
+
+def mlx_ground(target, image, base_url):
+    """Qwen3-VL JSON grounding via mlx_vlm.server."""
+    import base64
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": MLXPROMPT.format(target=target)},
+        {"type": "image_url",
+         "image_url": {"url": "data:image/png;base64," + b64}},
+    ]}]
+    content, dt, err = mlx_post(
+        messages, base_url, model="mlx-community/Qwen3-VL-2B-Instruct-4bit")
+    if err:
+        return None, dt, err
+    s, e = content.find("{"), content.rfind("}")
+    if s < 0 or e <= s:
+        return None, dt, f"unparseable: {content[:100]}"
+    try:
+        return json.loads(content[s:e + 1]), dt, None
+    except json.JSONDecodeError as ex:
+        return None, dt, f"bad json: {ex}"
+
+
+SHOWUIPROMPT = (
+    'In this screenshot of a Mac app, locate the "{target}". '
+    'Output the center coordinates of the element.'
+)
+SHOWUI_POS_RE = re.compile(r"position'?\s*:\s*'?([0-9.]+)\s+([0-9.]+)")
+
+
+def showui_ground(target, image, base_url):
+    """ShowUI-2B grounding; emits {'position': 'x y'} in 0-1 image space."""
+    import base64
+    import urllib.request
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    body = json.dumps({
+        "model": "mlx-community/ShowUI-2B-bf16-4bit",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": SHOWUIPROMPT.format(target=target)},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64," + b64}},
+        ]}],
+        "max_tokens": 80, "temperature": 0,
+    }).encode()
+    t0 = time.time()
+    req = urllib.request.Request(
+        base_url + "/v1/chat/completions", data=body,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            obj = json.loads(r.read())
+    except Exception as e:
+        return None, time.time() - t0, f"req: {e}"
+    dt = time.time() - t0
+    content = obj["choices"][0]["message"]["content"]
+    m = SHOWUI_POS_RE.search(content)
+    if not m:
+        return {"found": False}, dt, None
+    x, y = float(m.group(1)), float(m.group(2))
+    if not (0 <= x <= 1 and 0 <= y <= 1):
+        return {"found": False}, dt, None
+    return {"found": True, "x": x, "y": y}, dt, None
+
+
+def uitars_ground(target, image, base_url):
+    """UI-TARS-7B-DPO native action grounding; coords are 0-1000 image space.
+
+    Returns (resp_dict_with_x_y_0to1, dt, err) matching fm_ground's shape."""
+    import base64
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": UITARSPROMPT.format(target=target)},
+        {"type": "image_url",
+         "image_url": {"url": "data:image/png;base64," + b64}},
+    ]}]
+    content, dt, err = mlx_post(messages, base_url, max_tokens=80)
+    if err:
+        return None, dt, err
+    m = BOX_RE.search(content)
+    if not m:
+        return {"found": False}, dt, None
+    x, y = int(m.group(1)), int(m.group(2))
+    if x > 1000 or y > 1000:
+        return {"found": False}, dt, None
+    return {"found": True, "x": x / 1000.0, "y": y / 1000.0}, dt, None
+
+
 def fm_ground(target, image, schema_path):
     t0 = time.time()
     out, err = run([FM, "respond", FMPROMPT.format(target=target),
@@ -190,6 +308,7 @@ def main():
     ap.add_argument("--targets", type=int, default=20)
     ap.add_argument("--scales", default="1600,0")
     ap.add_argument("--engine", default="ocr,fm")
+    ap.add_argument("--mlx-url", default="http://127.0.0.1:8765")
     ap.add_argument("--tol", type=float, default=8.0)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -258,6 +377,51 @@ def main():
                                     match_score=round(score, 2),
                                     matched=mtext)
                     row["engines"].setdefault("ocr", {})[str(s)] = cell
+                if "mlx" in engines:
+                    resp, dt, err = mlx_ground(t["name"], img, args.mlx_url)
+                    cell = {"engine": "mlx", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and isinstance(resp.get("x"), (int, float)) \
+                            and isinstance(resp.get("y"), (int, float)):
+                        nx, ny = float(resp["x"]), float(resp["y"])
+                        # mlx prompt returns 0-1 fractions of the image;
+                        # convert to window-relative points via image dims
+                        pt_x = nx * iw * sx
+                        pt_y = ny * ih * sy
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist,
+                                    raw=resp)
+                    else:
+                        cell["found"] = False
+                        cell["raw"] = str(resp)[:120]
+                    row["engines"].setdefault("mlx", {})[str(s)] = cell
+                if "showui" in engines:
+                    resp, dt, err = showui_ground(t["name"], img, args.mlx_url)
+                    cell = {"engine": "showui", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and resp.get("found"):
+                        nx, ny = resp.get("x", 0), resp.get("y", 0)
+                        pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist)
+                    else:
+                        cell["found"] = False
+                    row["engines"].setdefault("showui", {})[str(s)] = cell
+                if "uitars" in engines:
+                    resp, dt, err = uitars_ground(t["name"], img, args.mlx_url)
+                    cell = {"engine": "uitars", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and resp.get("found"):
+                        nx, ny = resp.get("x", 0), resp.get("y", 0)
+                        pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist)
+                    else:
+                        cell["found"] = False
+                    row["engines"].setdefault("uitars", {})[str(s)] = cell
                 if "fm" in engines:
                     resp, dt, err = fm_ground(t["name"], img, str(schema_path))
                     cell = {"engine": "fm", "latency_s": round(dt, 2)}
@@ -281,7 +445,8 @@ def main():
                                ("miss" if c.get("found") else "nf"))
                     for s, c in cells.items())
             print(f"  {t['role']:<12} {t['name'][:36]:<38} "
-                  f"ocr[{fmt('ocr')}] fm[{fmt('fm')}]")
+                  f"ocr[{fmt('ocr')}] showui[{fmt('showui')}] "
+                  f"uitars[{fmt('uitars')}] fm[{fmt('fm')}]")
 
     print("\n===== SUMMARY =====")
     for eng in engines:
