@@ -19,18 +19,33 @@ Bundle: `~/.local/share/appledive/models/lfm3-vlm-windowed/lfm3_vl_2b_computerus
 Export: `cd ~/Projects/coreai-models && .venv/bin/python -m coreai_models.vlm.export lfm3-vl --output-dir <dir>`
 Serve: `llm-server --model <bundle> --port 8082 --server-model-name lfm3_vl_coreai`
 
-### Grounding benchmark — TextEdit, 10 targets, edge-padded 1024² input
+### Grounding benchmark — TextEdit, 15 targets, both scales
 
-| engine | runtime | hits | median latency | precision |
+| engine | runtime | 1600px hits | native hits | lat_med |
 |---|---|---|---|---|
-| **lfmcoreai** (this port) | CoreAI .aimodel f16 | **7/10 (70%)** | **3.98s** | dist_med 16.1pt |
-| lfmc LFM3-VL-2B-CU | llama.cpp Q4_K_M | 7/10 (70%) | 3.36s | dist_med 16.6pt |
-| coreai qwen3_vl_2b | CoreAI .aimodel | 1/15 (7%) | 0.56s | — |
+| **lfmcoreai** (this port) | CoreAI .aimodel f16 | **13/15 (87%)** | 11/15 (73%) | ~3.7s |
+| lfmc LFM3-VL-2B-CU | llama.cpp Q4_K_M | 11/15 (73%) | 12/15 (80%) | ~3.0s |
+| coreai qwen3_vl_2b | CoreAI .aimodel | 1/15 (7%) | — | 0.56s |
 
-**Parity with llama.cpp on identical weights.** ~1041 prompt tokens,
-~100-400 completion tokens, finish=stop (no rambling).
+**Parity-or-better vs llama.cpp on identical weights** (24/30 vs 23/30
+across both scales — within noise). Miss overlap is near-identical:
+`bold`@1600 (20.8pt vs 21.3pt) and `Close` (23.7 vs 24.0) fail the same
+way on both runtimes — same weights, same decisions; divergences are
+Q4_K_M-vs-f16 quantization noise. ~1041 prompt tokens, ~100-400
+completion tokens, finish=stop (no rambling).
 
-Reproduce: `python3 benchmarks/ground.py --app TextEdit --engine lfmcoreai --targets 10 --scales 0 --coreai-url http://127.0.0.1:8082 --coreai-model lfm3_vl_coreai`
+Earlier 10-target run (scales=0 only): lfmcoreai 7/10 vs lfmc 7/10.
+
+Reproduce: `python3 benchmarks/ground.py --app TextEdit --engine lfmcoreai --targets 15 --scales 1600,0 --coreai-url http://127.0.0.1:8082 --coreai-model lfm3_vl_coreai`
+
+### Numerical parity vs HF (eager torch, bf16)
+
+| check | result |
+|---|---|
+| vision tower, S=48 | max\|diff\| 1.1e-4, cosine ≈ 1.0 |
+| text decoder, S=48 | cosine 0.99998 |
+| text decoder, **S=600 > window** | cosine 0.99986, max\|diff\| 0.25 — uniform bf16 noise, no boundary-concentrated error |
+| window mask semantics | analytically identical to HF `sliding_window_overlay` (`kv > q−256` ⟺ `q−k < 256`) |
 
 ### Port architecture (all in `lfm3-vl-port` branch)
 
