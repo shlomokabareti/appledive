@@ -254,6 +254,82 @@ def showui_ground(target, image, base_url):
     return {"found": True, "x": x, "y": y}, dt, None
 
 
+LFMC_PROMPT = 'Click the {target}.'
+LFMC_POINT_RE = re.compile(r'"point"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]')
+LFMC_TAG_RE = re.compile(r'<points?[^>]*\bx="(\d+)"[^>]*\by="(\d+)"')
+LFMC_XY_RE = re.compile(r"x\s*=\s*(\d{1,4})\s*,?\s*y\s*=\s*(\d{1,4})")
+LFMC_ARR_RE = re.compile(r"\[\s*(\d{1,4})\s*,\s*(\d{1,4})"
+                         r"(?:\s*,\s*(\d{1,4})\s*,\s*(\d{1,4}))?\s*\]")
+
+
+def lfmc_ground(target, image, base_url, iw=None, ih=None):
+    """LFM3-VL-2B-ComputerUse via llama-server.
+
+    Emits coords normalized 0-1000 (ScreenSpot convention) in whichever of
+    several formats the model picks: {"point":[x,y]}, <points x= y=>,
+    bare [x,y] or bbox [x1,y1,x2,y2], or free-text x=N,y=N in reasoning.
+    Returns (resp_dict_with_x_y_0to1, dt, err)."""
+    import base64
+    import urllib.request
+    b64 = base64.b64encode(open(image, "rb").read()).decode()
+    body = json.dumps({
+        "model": "lfm3cu",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": LFMC_PROMPT.format(target=target)},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64," + b64}},
+        ]}],
+        "max_tokens": 1200, "temperature": 0,
+    }).encode()
+    t0 = time.time()
+    req = urllib.request.Request(
+        base_url + "/v1/chat/completions", data=body,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            obj = json.loads(r.read())
+    except Exception as e:
+        return None, time.time() - t0, f"req: {e}"
+    dt = time.time() - t0
+    msg = obj["choices"][0]["message"]
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or ""
+
+    def norm_pair(a, b):
+        x, y = int(a), int(b)
+        # 0-1000 normalized; tolerate pixel coords by rescaling to image dims
+        if x > 1000 and iw and x <= iw:
+            x = x * 1000 / iw
+        if y > 1000 and ih and y <= ih:
+            y = y * 1000 / ih
+        if x > 1000 or y > 1000:
+            return None
+        return x / 1000.0, y / 1000.0
+
+    for text in (content, reasoning):
+        m = LFMC_POINT_RE.search(text) or LFMC_TAG_RE.search(text)
+        if m:
+            pair = norm_pair(m.group(1), m.group(2))
+            if pair:
+                return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
+        m = LFMC_ARR_RE.search(text)
+        if m:
+            if m.group(3) is not None:  # bbox -> center
+                cx = (int(m.group(1)) + int(m.group(3))) / 2
+                cy = (int(m.group(2)) + int(m.group(4))) / 2
+                pair = norm_pair(cx, cy)
+            else:
+                pair = norm_pair(m.group(1), m.group(2))
+            if pair:
+                return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
+    m = LFMC_XY_RE.search(reasoning) or LFMC_XY_RE.search(content)
+    if m:
+        pair = norm_pair(m.group(1), m.group(2))
+        if pair:
+            return {"found": True, "x": pair[0], "y": pair[1]}, dt, None
+    return {"found": False}, dt, None
+
+
 def uitars_ground(target, image, base_url):
     """UI-TARS-7B-DPO native action grounding; coords are 0-1000 image space.
 
@@ -309,6 +385,7 @@ def main():
     ap.add_argument("--scales", default="1600,0")
     ap.add_argument("--engine", default="ocr,fm")
     ap.add_argument("--mlx-url", default="http://127.0.0.1:8765")
+    ap.add_argument("--lfmc-url", default="http://127.0.0.1:8766")
     ap.add_argument("--tol", type=float, default=8.0)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -409,6 +486,20 @@ def main():
                     else:
                         cell["found"] = False
                     row["engines"].setdefault("showui", {})[str(s)] = cell
+                if "lfmc" in engines:
+                    resp, dt, err = lfmc_ground(
+                        t["name"], img, args.lfmc_url, iw, ih)
+                    cell = {"engine": "lfmc", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and resp.get("found"):
+                        nx, ny = resp.get("x", 0), resp.get("y", 0)
+                        pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist)
+                    else:
+                        cell["found"] = False
+                    row["engines"].setdefault("lfmc", {})[str(s)] = cell
                 if "uitars" in engines:
                     resp, dt, err = uitars_ground(t["name"], img, args.mlx_url)
                     cell = {"engine": "uitars", "latency_s": round(dt, 2)}
@@ -445,7 +536,8 @@ def main():
                                ("miss" if c.get("found") else "nf"))
                     for s, c in cells.items())
             print(f"  {t['role']:<12} {t['name'][:36]:<38} "
-                  f"ocr[{fmt('ocr')}] showui[{fmt('showui')}] "
+                  f"ocr[{fmt('ocr')}] lfmc[{fmt('lfmc')}] "
+                  f"showui[{fmt('showui')}] "
                   f"uitars[{fmt('uitars')}] fm[{fmt('fm')}]")
 
     print("\n===== SUMMARY =====")
