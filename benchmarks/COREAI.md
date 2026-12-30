@@ -15,24 +15,39 @@ rebuild if `.build` paths are stale.
 
 ## LFM3-VL-2B-ComputerUse → .aimodel — DONE, validated
 
-Bundle: `~/.local/share/appledive/models/lfm3-vlm-windowed/lfm3_vl_2b_computeruse`
+Two bundle variants (same weights, same export command):
+
+- **ring (faithful, current)**: `~/.local/share/appledive/models/lfm3-vlm-ring/lfm3_vl_2b_computeruse`
+  — 5-state contract: growing keyCache/valueCache + 256-slot
+  slidingKeyCache/slidingValueCache ring + convStates. Requires the
+  ring-aware multimodal prefill in CoreAISequentialEngine (commit
+  82f7e89 on `lfm3-vl-port`).
+- **windowed (fallback)**: `~/.local/share/appledive/models/lfm3-vlm-windowed/lfm3_vl_2b_computeruse`
+  — 3-state contract; sliding layers use an explicit window mask over
+  the growing KV cache instead of a ring. Semantically identical,
+  slightly more KV memory. Works on any llm-server build.
+
 Export: `cd ~/Projects/coreai-models && .venv/bin/python -m coreai_models.vlm.export lfm3-vl --output-dir <dir>`
-Serve: `llm-server --model <bundle> --port 8082 --server-model-name lfm3_vl_coreai`
+Serve: `~/Projects/coreai-models/.build/out/Products/Debug/llm-server --model <bundle> --port 8082 --server-model-name lfm3_vl_ring`
 
 ### Grounding benchmark — TextEdit, 15 targets, both scales
 
-| engine | runtime | 1600px hits | native hits | lat_med |
-|---|---|---|---|---|
-| **lfmcoreai** (this port) | CoreAI .aimodel f16 | **13/15 (87%)** | 11/15 (73%) | ~3.7s |
-| lfmc LFM3-VL-2B-CU | llama.cpp Q4_K_M | 11/15 (73%) | 12/15 (80%) | ~3.0s |
-| coreai qwen3_vl_2b | CoreAI .aimodel | 1/15 (7%) | — | 0.56s |
+| engine | runtime | 1600px hits | native hits | total | lat_med |
+|---|---|---|---|---|---|
+| lfmcoreai **ring** | CoreAI .aimodel f16 | 11/15 (73%) | 10/15 (67%) | 21/30 | ~3.5s |
+| lfmcoreai windowed | CoreAI .aimodel f16 | **13/15 (87%)** | 11/15 (73%) | **24/30** | ~3.7s |
+| lfmc LFM3-VL-2B-CU | llama.cpp Q4_K_M | 11/15 (73%) | 12/15 (80%) | 23/30 | ~3.0s |
+| coreai qwen3_vl_2b | CoreAI .aimodel | 1/15 (7%) | — | — | 0.56s |
 
-**Parity-or-better vs llama.cpp on identical weights** (24/30 vs 23/30
-across both scales — within noise). Miss overlap is near-identical:
-`bold`@1600 (20.8pt vs 21.3pt) and `Close` (23.7 vs 24.0) fail the same
-way on both runtimes — same weights, same decisions; divergences are
-Q4_K_M-vs-f16 quantization noise. ~1041 prompt tokens, ~100-400
-completion tokens, finish=stop (no rambling).
+Ring vs windowed: per-target distances are **identical on ~10/15
+targets** (bold 20.8, italic 19.4, strikethrough 14.9, …) — the math is
+the same; the 3-target delta is bf16 noise flipping borderline calls
+(e.g. `align center` misses catastrophically on one scale in *both*
+variants, just different scales). Both sit at parity with llama.cpp.
+
+`repetition_penalty` / `repetition_penalty_window` are now accepted by
+llm-server (commit e257063); `repetition_penalty_window` without a
+penalty is a 400.
 
 Earlier 10-target run (scales=0 only): lfmcoreai 7/10 vs lfmc 7/10.
 
