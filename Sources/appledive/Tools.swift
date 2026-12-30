@@ -23,15 +23,16 @@ private func jsonText(_ value: Any) -> String {
 private func audited(
     _ tool: String,
     app: String?,
+    agent: String? = nil,
     detail: String,
     _ body: () async throws -> CallTool.Result
 ) async throws -> CallTool.Result {
     do {
         let result = try await body()
-        Policy.audit(tool: tool, app: app, detail: detail, outcome: "ok")
+        Policy.audit(tool: tool, app: app, agent: agent, detail: detail, outcome: "ok")
         return result
     } catch {
-        Policy.audit(tool: tool, app: app, detail: detail, outcome: "error: \(error.localizedDescription)")
+        Policy.audit(tool: tool, app: app, agent: agent, detail: detail, outcome: "error: \(error.localizedDescription)")
         throw error
     }
 }
@@ -74,6 +75,7 @@ private struct LocateArgs: Decodable, Sendable {
     var app: String
     var target: String
     var maxSide: Int?
+    var model: Bool?
 }
 
 private struct OcrArgs: Decodable, Sendable {
@@ -92,6 +94,7 @@ private struct ClickArgs: Decodable, Sendable {
     var button: String?
     var double: Bool?
     var maxSide: Int?
+    var model: Bool?
 }
 
 private struct TypeArgs: Decodable, Sendable {
@@ -193,26 +196,6 @@ private let maxSideProp = prop("integer", "Downscale longest edge to N pixels (d
 
 // MARK: - Shared flows
 
-/// Screenshot `app`'s window, ground `target` on-device, return hit in
-/// window-relative points. Throws typed errors the tools surface to agents.
-private func groundInAppWindow(
-    app: String,
-    target: String,
-    maxSide: Int = 1600
-) async throws -> (shot: Capture.Shot, hit: Eyes.GroundHit, rx: Double, ry: Double) {
-    let shot = try await Capture.screenshot(app: app, screen: nil, maxSide: maxSide)
-    guard shot.windowId != nil, shot.windowWidth > 0 else {
-        try? FileManager.default.removeItem(atPath: shot.path)
-        throw PolicyError.dangerous("no capturable window for \(app) — use snapshot + ref instead")
-    }
-    guard let hit = try await Eyes.ground(target, in: shot.path) else {
-        try? FileManager.default.removeItem(atPath: shot.path)
-        throw Eyes.EyesError.badResponse("on-device model could not locate \"\(target)\" in the \(app) window")
-    }
-    let (rx, ry) = Capture.windowRelativePoint(x: Double(hit.x), y: Double(hit.y), in: shot)
-    return (shot, hit, rx, ry)
-}
-
 // MARK: - Registration
 
 func registerTools(on server: Server) async {
@@ -226,13 +209,15 @@ func registerTools(on server: Server) async {
             inputSchema: emptySchema()
         ),
         arguments: EmptyArgs.self
-    ) { _, _ in
+    ) { _, ctx in
         let ad = try await Desktop.json(["status"], timeout: 10)
         let adData = ad["data"] ?? ad
         let fmOK = await Eyes.isAvailable()
         let fmLine = fmOK ? "available (\(await Eyes.modelName()))" : await Eyes.unavailableReason()
         let cfg = Policy.loadConfig()
+        let client = ctx.clientInfo?.name ?? "unknown"
         return ok("""
+        client: \(client)
         agent-desktop: \(jsonText(adData))
 
         eyes (fm / Foundation Models): \(fmLine)
@@ -352,26 +337,37 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "locate",
-            description: "Find a UI element by description and return its position — does NOT click. Returns window-relative points ready for click(x,y) or mouse targeting, plus the on-device model's label and confidence.",
+            description: """
+            Find a UI element by description — does NOT click. Cascade: AX tree
+            fuzzy-match (returns a usable `ref`) → on-device OCR text match →
+            optional on-device VLM (`model=true`, measured unreliable for UI
+            grounding). Returns the best hit with window-relative points.
+            """,
             inputSchema: schema([
                 "app": appProp,
-                "target": prop("string", "Natural-language description, e.g. \"the blue Sign in button\""),
+                "target": prop("string", "Natural-language description, e.g. \"the Sign in button\""),
                 "maxSide": maxSideProp,
+                "model": prop("boolean", "Also try on-device VLM grounding as last resort (slow, low accuracy)"),
             ], required: ["app", "target"])
         ),
         arguments: LocateArgs.self
     ) { args, _ in
-        let (shot, hit, rx, ry) = try await groundInAppWindow(
-            app: args.app, target: args.target, maxSide: args.maxSide ?? 1600
-        )
-        defer { try? FileManager.default.removeItem(atPath: shot.path) }
-        return ok("""
-        found: \(hit.label.isEmpty ? args.target : hit.label)
-        window-relative point: (\(rx), \(ry))
-        pixel: (\(hit.x), \(hit.y)) in \(shot.pixelWidth)x\(shot.pixelHeight) image
-        confidence: \(hit.confidence)
-        window: \(shot.windowTitle ?? args.app) (\(shot.windowId ?? "no-id"))
-        """)
+        guard let hit = try await Locate.find(
+            app: args.app, target: args.target,
+            maxSide: args.maxSide ?? 1600, useModel: args.model == true
+        ) else {
+            return fail("could not locate \"\(args.target)\" in \(args.app) via AX tree or OCR")
+        }
+        defer { if let p = hit.shotPath { try? FileManager.default.removeItem(atPath: p) } }
+        var lines = [
+            "via: \(hit.via)",
+            "label: \(hit.label)",
+            "window-relative point: (\(Int(hit.x)), \(Int(hit.y)))",
+            "confidence: \(String(format: "%.2f", hit.confidence))",
+        ]
+        if let ref = hit.ref { lines.append("ref: \(ref) — prefer click(ref:) over pixels") }
+        if let wid = hit.windowId { lines.append("window: \(wid)") }
+        return ok(lines.joined(separator: "\n"))
     }
 
     await server.addTool(
@@ -424,23 +420,25 @@ func registerTools(on server: Server) async {
             inputSchema: schema([
                 "ref": refProp,
                 "app": appProp,
-                "target": prop("string", "Natural-language description of what to click"),
+                "target": prop("string", "Natural-language description — resolved via AX tree, then OCR, then optional model"),
                 "x": prop("number", "Window-relative x in points (with app)"),
                 "y": prop("number", "Window-relative y in points (with app)"),
                 "button": prop("string", "Mouse button for pixel clicks: left, right, middle"),
                 "double": prop("boolean", "Double-click"),
                 "maxSide": maxSideProp,
+                "model": prop("boolean", "Allow on-device VLM grounding as last resort for target"),
             ])
         ),
         arguments: ClickArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         // Resolve app for policy: explicit arg, else via ref's snapshot.
         var policyApp = args.app
         if policyApp == nil, let ref = args.ref {
             policyApp = await Policy.app(forRef: ref)
         }
         let detail = args.ref ?? args.target ?? "(\(args.x ?? 0),\(args.y ?? 0))"
-        return try await audited("click", app: policyApp, detail: detail) {
+        return try await audited("click", app: policyApp, agent: agent, detail: detail) {
             try Policy.requireAct("click", app: policyApp)
 
             if let ref = args.ref {
@@ -463,18 +461,30 @@ func registerTools(on server: Server) async {
             var hitConf = 0.0
             var shotPath = ""
             if let target = args.target {
-                let grounded = try await groundInAppWindow(
-                    app: app, target: target, maxSide: args.maxSide ?? 1600
-                )
-                shotPath = grounded.shot.path
-                guard let wid = grounded.shot.windowId else {
-                    try? FileManager.default.removeItem(atPath: shotPath)
-                    return fail("no capturable window for \(app)")
+                guard let hit = try await Locate.find(
+                    app: app, target: target,
+                    maxSide: args.maxSide ?? 1600, useModel: args.model == true
+                ) else {
+                    return fail("could not locate \"\(target)\" in \(app) via AX tree or OCR")
+                }
+                shotPath = hit.shotPath ?? ""
+                // AX hit → semantic ref click is strictly better than pixels.
+                if hit.via == "ax", let ref = hit.ref {
+                    let clicks = (args.double == true) ? 2 : 1
+                    for _ in 0..<clicks {
+                        _ = try await Desktop.json(["click", ref], timeout: 15)
+                    }
+                    return ok("clicked \(ref) via locate:ax [\(hit.label)]" +
+                              (clicks > 1 ? " x\(clicks)" : ""))
+                }
+                guard let wid = hit.windowId else {
+                    if !shotPath.isEmpty { try? FileManager.default.removeItem(atPath: shotPath) }
+                    return fail("locate hit has no window id for \(app) — try snapshot + ref")
                 }
                 windowId = wid
-                rx = grounded.rx; ry = grounded.ry
-                hitLabel = grounded.hit.label
-                hitConf = grounded.hit.confidence
+                rx = hit.x; ry = hit.y
+                hitLabel = "\(hit.via): \(hit.label)"
+                hitConf = hit.confidence
             } else if let x = args.x, let y = args.y {
                 guard let data = try await Desktop.data(["list-windows", "--app", app]) as? [[String: Any]],
                       let win = Capture.pickWindow(data, app: app),
@@ -515,9 +525,10 @@ func registerTools(on server: Server) async {
             ], required: ["ref", "text"])
         ),
         arguments: TypeArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("type", app: app, detail: "\(args.ref) ← \(args.text.prefix(120))") {
+        return try await audited("type", app: app, agent: agent, detail: "\(args.ref) ← \(args.text.prefix(120))") {
             try Policy.requireAct("type", app: app)
             _ = try await Desktop.json(["type", args.ref, args.text], timeout: 30)
             if args.submit == true {
@@ -540,8 +551,9 @@ func registerTools(on server: Server) async {
             ], required: ["combo"])
         ),
         arguments: PressArgs.self
-    ) { args, _ in
-        return try await audited("press", app: args.app, detail: args.combo) {
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        return try await audited("press", app: args.app, agent: agent, detail: args.combo) {
             try Policy.requireAct("press", app: args.app)
             try Policy.checkCombo(args.combo, force: args.force ?? false)
             var cmd = ["press", args.combo]
@@ -563,9 +575,10 @@ func registerTools(on server: Server) async {
             ], required: ["ref"])
         ),
         arguments: ScrollArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("scroll", app: app, detail: "\(args.ref) \(args.direction ?? "down")") {
+        return try await audited("scroll", app: app, agent: agent, detail: "\(args.ref) \(args.direction ?? "down")") {
             try Policy.requireAct("scroll", app: app)
             var cmd = ["scroll", args.ref]
             if let direction = args.direction { cmd += ["--direction", direction] }
@@ -585,9 +598,10 @@ func registerTools(on server: Server) async {
             ], required: ["ref", "value"])
         ),
         arguments: RefValueArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("set_value", app: app, detail: "\(args.ref) = \(args.value.prefix(120))") {
+        return try await audited("set_value", app: app, agent: agent, detail: "\(args.ref) = \(args.value.prefix(120))") {
             try Policy.requireAct("set_value", app: app)
             _ = try await Desktop.json(["set-value", args.ref, args.value], timeout: 15)
             return ok("set \(args.ref) = \(args.value)")
@@ -604,9 +618,10 @@ func registerTools(on server: Server) async {
             ], required: ["ref", "value"])
         ),
         arguments: RefValueArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("select", app: app, detail: "\(args.ref) → \(args.value)") {
+        return try await audited("select", app: app, agent: agent, detail: "\(args.ref) → \(args.value)") {
             try Policy.requireAct("select", app: app)
             _ = try await Desktop.json(["select", args.ref, args.value], timeout: 15)
             return ok("selected \(args.value) in \(args.ref)")
@@ -623,9 +638,10 @@ func registerTools(on server: Server) async {
             ], required: ["ref"])
         ),
         arguments: ToggleArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("toggle", app: app, detail: "\(args.ref) \(args.state ?? "toggle")") {
+        return try await audited("toggle", app: app, agent: agent, detail: "\(args.ref) \(args.state ?? "toggle")") {
             try Policy.requireAct("toggle", app: app)
             let verb: String
             switch args.state {
@@ -645,9 +661,10 @@ func registerTools(on server: Server) async {
             inputSchema: schema(["ref": refProp], required: ["ref"])
         ),
         arguments: RefArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let app = await Policy.app(forRef: args.ref)
-        return try await audited("right_click", app: app, detail: args.ref) {
+        return try await audited("right_click", app: app, agent: agent, detail: args.ref) {
             try Policy.requireAct("right_click", app: app)
             _ = try await Desktop.json(["right-click", args.ref], timeout: 15)
             return ok("right-clicked \(args.ref)")
@@ -717,12 +734,13 @@ func registerTools(on server: Server) async {
             ], required: ["fromRef", "toRef"])
         ),
         arguments: DragArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         try Policy.requireHeaded("drag")
         let fromApp = await Policy.app(forRef: args.fromRef ?? "")
         let toApp = await Policy.app(forRef: args.toRef ?? "")
         let app = fromApp ?? toApp
-        return try await audited("drag", app: app, detail: "\(args.fromRef ?? "?") → \(args.toRef ?? "?")") {
+        return try await audited("drag", app: app, agent: agent, detail: "\(args.fromRef ?? "?") → \(args.toRef ?? "?")") {
             try Policy.requireAct("drag", app: app)
             _ = try await Desktop.json(
                 ["drag", "--from", args.fromRef!, "--to", args.toRef!, "--headed"],
@@ -746,27 +764,28 @@ func registerTools(on server: Server) async {
             ])
         ),
         arguments: OpenArgs.self
-    ) { args, _ in
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
         let targets = [args.app, args.url, args.path].compactMap { $0 }.count
         guard targets == 1 else {
             return fail("open needs exactly one of: app, url, path")
         }
         if let url = args.url {
-            return try await audited("open", app: nil, detail: "url \(url)") {
+            return try await audited("open", app: nil, agent: agent, detail: "url \(url)") {
                 try Policy.requireAct("open")
                 _ = try await Desktop.run(["/usr/bin/open", "-g", url], timeout: 15)
                 return ok("opened \(url) in background")
             }
         }
         if let path = args.path {
-            return try await audited("open", app: nil, detail: "path \(path)") {
+            return try await audited("open", app: nil, agent: agent, detail: "path \(path)") {
                 try Policy.requireAct("open")
                 _ = try await Desktop.run(["/usr/bin/open", "-g", path], timeout: 15)
                 return ok("opened \(path) in background")
             }
         }
         let appName = args.app!
-        return try await audited("open", app: appName, detail: "app \(appName)") {
+        return try await audited("open", app: appName, agent: agent, detail: "app \(appName)") {
             try Policy.requireAct("open", app: appName)
             var cmd = ["launch", appName]
             if let extra = args.arguments {

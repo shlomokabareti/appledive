@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Grounding benchmark: score locate strategies against AX-tree ground truth.
+
+Engines:
+  ocr — Vision OCR text boxes + fuzzy text match (the deterministic path)
+  fm  — fm/AFM VLM grounding, normalized 0-1 coords (the learned path)
+
+For each named interactive element in the AX snapshot we attempt to locate it
+in the window screenshot, then check whether the predicted point lands inside
+the element's real frame (screen points, mapped into window-relative space).
+
+Usage:
+    python3 benchmarks/ground.py --app Safari [--app TextEdit] \
+        [--targets 20] [--scales 1600,0] [--engine ocr,fm] [--out r.json]
+"""
+import argparse
+import difflib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+AD = "agent-desktop"
+FM = "/usr/bin/fm"
+OCR_SWIFT = Path(__file__).parent / "ocr.swift"
+SCHEMA_NORM = {
+    "type": "object", "title": "G", "additionalProperties": False,
+    "properties": {
+        "found": {"type": "boolean"},
+        "x": {"type": "number"}, "y": {"type": "number"},
+        "confidence": {"type": "number"}, "label": {"type": "string"},
+    },
+    "required": ["found", "x", "y", "confidence", "label"],
+}
+FMPROMPT = (
+    'Locate the UI element described as: "{target}" in this screenshot. '
+    "x,y are coordinates from 0 to 1 (fraction of image width/height, "
+    "top-left origin) at the element's center. "
+    "Set found=false with x=0,y=0,confidence=0 when the element is not visible."
+)
+INTERACTIVE_ROLES = {
+    "button", "checkbox", "radio", "radiobutton", "textfield", "popupbutton",
+    "menubutton", "link", "tab", "cell", "menuitem", "slider", "stepper",
+    "segmented", "searchfield", "combobox", "list", "row", "textfield",
+}
+
+
+def run(cmd, timeout=120):
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    return p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def ad_json(args, timeout=60):
+    out, err = run([AD, *args, "--session", "appledive-bench"], timeout)
+    start = out.find("{")
+    if start < 0:
+        raise RuntimeError(f"agent-desktop {args}: {err[:300]}")
+    return json.loads(out[start:])
+
+
+def pick_window(app):
+    d = ad_json(["list-windows", "--app", app])
+    ws = None
+    def find(o):
+        nonlocal ws
+        if isinstance(o, list) and o and isinstance(o[0], dict) and "app_name" in o[0]:
+            ws = o
+        elif isinstance(o, dict):
+            for v in o.values():
+                if ws is None:
+                    find(v)
+    find(d)
+    pool = [w for w in (ws or []) if not w.get("minimized")]
+    if not pool:
+        raise RuntimeError(f"no windows for {app}")
+    return (next((w for w in pool if w.get("visible") and w.get("is_focused")), None)
+            or next((w for w in pool if w.get("visible")), None)
+            or pool[0])
+
+
+def collect_targets(tree, max_targets):
+    out, seen = [], set()
+    def walk(n):
+        role = (n.get("role") or "").lower()
+        name = (n.get("name") or "").strip()
+        b = n.get("bounds") or {}
+        w, h = b.get("width", 0), b.get("height", 0)
+        states = n.get("states") or []
+        if (name and role in INTERACTIVE_ROLES and w >= 12 and h >= 12
+                and "hidden" not in states and "disabled" not in states
+                and name not in seen):
+            seen.add(name)
+            out.append({"name": name, "role": role,
+                        "x": b["x"], "y": b["y"], "w": w, "h": h})
+        for c in n.get("children", []):
+            walk(c)
+    walk(tree)
+    return out
+
+
+def in_window(t, wb):
+    """Element frame must intersect the window rect to be scorable.
+
+    Safari/web AX bounds can be negative or content-space — only trust
+    geometry that lands inside the captured window."""
+    x0, y0 = t["x"], t["y"]
+    x1, y1 = x0 + t["w"], y0 + t["h"]
+    wx1, wy1 = wb["x"] + wb["width"], wb["y"] + wb["height"]
+    return x1 > wb["x"] and y1 > wb["y"] and x0 < wx1 and y0 < wy1
+
+
+def png_size(path):
+    out, _ = run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)])
+    w = h = None
+    for line in out.splitlines():
+        if "pixelWidth" in line: w = int(line.split()[-1])
+        if "pixelHeight" in line: h = int(line.split()[-1])
+    return w, h
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def ocr_boxes(image):
+    out, err = run(["swift", str(OCR_SWIFT), image], timeout=180)
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"  ocr failed: {err[:200]} {out[:200]}", file=sys.stderr)
+        return []
+
+
+def locate_ocr(target, boxes, iw, ih, sx, sy):
+    """Fuzzy-match target text against OCR boxes. Returns (pt_x, pt_y, score, matched_text)."""
+    t = norm(target)
+    if not t:
+        return None
+    t_tok = set(t.split())
+    best = (0.0, None)
+    for b in boxes:
+        o = norm(b["text"])
+        if len(o) < 3:
+            continue
+        o_tok = set(o.split())
+        coverage = len(t_tok & o_tok) / max(len(t_tok), 1)
+        seq = difflib.SequenceMatcher(None, t, o).ratio() if len(o) >= 4 else 0.0
+        score = max(coverage, seq)
+        if score > best[0]:
+            best = (score, b)
+    if best[1] is None or best[0] < 0.6:
+        return None
+    b = best[1]
+    cx = (b["x"] + b["w"] / 2) * sx
+    cy = (b["y"] + b["h"] / 2) * sy
+    return cx, cy, best[0], b["text"]
+
+
+def fm_ground(target, image, schema_path):
+    t0 = time.time()
+    out, err = run([FM, "respond", FMPROMPT.format(target=target),
+                    "--image", image, "--schema", schema_path,
+                    "--no-stream", "--greedy"], timeout=180)
+    dt = time.time() - t0
+    raw = out.strip()
+    s, e = raw.find("{"), raw.rfind("}")
+    if s < 0 or e <= s:
+        return None, dt, f"unparseable: {raw[:100]}"
+    try:
+        return json.loads(raw[s:e + 1]), dt, None
+    except json.JSONDecodeError as ex:
+        return None, dt, f"bad json: {ex}"
+
+
+def score_point(pt_x, pt_y, t, wb, tol):
+    ex0, ey0 = t["x"] - wb["x"], t["y"] - wb["y"]
+    ex1, ey1 = ex0 + t["w"], ey0 + t["h"]
+    inside = (ex0 - tol <= pt_x <= ex1 + tol and ey0 - tol <= pt_y <= ey1 + tol)
+    dist = (((pt_x - (ex0 + t["w"] / 2)) ** 2 +
+             (pt_y - (ey0 + t["h"] / 2)) ** 2) ** 0.5)
+    return inside, round(dist, 1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app", action="append", required=True)
+    ap.add_argument("--targets", type=int, default=20)
+    ap.add_argument("--scales", default="1600,0")
+    ap.add_argument("--engine", default="ocr,fm")
+    ap.add_argument("--tol", type=float, default=8.0)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    engines = [e.strip() for e in args.engine.split(",")]
+    scales = [int(s) for s in args.scales.split(",")]
+
+    schema_path = Path(tempfile.mkstemp(suffix=".json")[1])
+    schema_path.write_text(json.dumps(SCHEMA_NORM))
+    results = []
+
+    for app in args.app:
+        win = pick_window(app)
+        wid, wb = win["id"], win["bounds"]
+        print(f"\n=== {app} {wid} '{win.get('title')}' "
+              f"{wb['width']:.0f}x{wb['height']:.0f}pt ===")
+        snap = ad_json(["snapshot", "--app", app, "--window-id", wid,
+                        "--include-bounds", "-i"])
+        all_targets = collect_targets(snap["data"]["tree"], args.targets * 4)
+        targets = [t for t in all_targets if in_window(t, wb)]
+        if len(targets) > args.targets:
+            step = len(targets) / args.targets
+            targets = [targets[int(i * step)] for i in range(args.targets)]
+        skipped = len(all_targets) - len(targets)
+        print(f"{len(targets)} targets ({skipped} off-window/unscorable)")
+
+        full = Path(tempfile.mkstemp(suffix=".png")[1])
+        ad_json(["screenshot", "--app", app, "--window-id", wid, str(full)])
+        fw, fh = png_size(full)
+        print(f"screenshot {fw}x{fh}px")
+
+        scale_imgs = []
+        for s in scales:
+            img = Path(tempfile.mkstemp(suffix=".png")[1])
+            if s > 0:
+                run(["sips", "-Z", str(s), "--out", str(img), str(full)])
+            else:
+                img.write_bytes(full.read_bytes())
+            iw, ih = png_size(img)
+            sx, sy = wb["width"] / iw, wb["height"] / ih
+            scale_imgs.append((s, str(img), iw, ih, sx, sy))
+
+        # OCR once per scale image (cached)
+        ocr_cache = {}
+        if "ocr" in engines:
+            for s, img, iw, ih, sx, sy in scale_imgs:
+                t0 = time.time()
+                boxes = ocr_boxes(img)
+                ocr_cache[s] = (boxes, time.time() - t0)
+                print(f"  scale {s}: {iw}x{ih}px, {len(boxes)} ocr boxes "
+                      f"({ocr_cache[s][1]:.1f}s)")
+
+        for t in targets:
+            row = {"app": app, "target": t["name"], "role": t["role"],
+                   "bounds": t, "engines": {}}
+            for s, img, iw, ih, sx, sy in scale_imgs:
+                if "ocr" in engines:
+                    boxes, _ = ocr_cache[s]
+                    hit = locate_ocr(t["name"], boxes, iw, ih, sx, sy)
+                    cell = {"engine": "ocr"}
+                    if hit is None:
+                        cell["found"] = False
+                    else:
+                        px, py, score, mtext = hit
+                        inside, dist = score_point(px, py, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist,
+                                    match_score=round(score, 2),
+                                    matched=mtext)
+                    row["engines"].setdefault("ocr", {})[str(s)] = cell
+                if "fm" in engines:
+                    resp, dt, err = fm_ground(t["name"], img, str(schema_path))
+                    cell = {"engine": "fm", "latency_s": round(dt, 2)}
+                    if err:
+                        cell["error"] = err
+                    elif resp and resp.get("found"):
+                        nx, ny = resp.get("x", 0), resp.get("y", 0)
+                        pt_x, pt_y = nx * wb["width"], ny * wb["height"]
+                        inside, dist = score_point(pt_x, pt_y, t, wb, args.tol)
+                        cell.update(found=True, hit=inside, dist_pt=dist,
+                                    confidence=resp.get("confidence"),
+                                    label=resp.get("label"))
+                    else:
+                        cell["found"] = False
+                    row["engines"].setdefault("fm", {})[str(s)] = cell
+            results.append(row)
+            def fmt(eng):
+                cells = row["engines"].get(eng, {})
+                return " ".join(
+                    f"{s}:" + ("HIT" if c.get("hit") else
+                               ("miss" if c.get("found") else "nf"))
+                    for s, c in cells.items())
+            print(f"  {t['role']:<12} {t['name'][:36]:<38} "
+                  f"ocr[{fmt('ocr')}] fm[{fmt('fm')}]")
+
+    print("\n===== SUMMARY =====")
+    for eng in engines:
+        for s in scales:
+            cells = [r["engines"].get(eng, {}).get(str(s), {})
+                     for r in results]
+            found = [c for c in cells if c.get("found")]
+            hits = [c for c in found if c.get("hit")]
+            lats = sorted(c.get("latency_s", 0) for c in cells)
+            dists = sorted(c["dist_pt"] for c in hits)
+            def pct(p, xs): return xs[min(len(xs) - 1, int(len(xs) * p))] if xs else 0
+            print(f"{eng} maxSide={s}: n={len(cells)} located={len(found)} "
+                  f"hit={len(hits)} ({100*len(hits)/max(len(cells),1):.0f}%) "
+                  f"dist_med={pct(.5,dists)}pt lat_med={pct(.5,lats)}s")
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(results, indent=1))
+        print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -34,3 +34,4 @@ do {
     log("server failed: \(error.localizedDescription)")
     exit(1)
 }
+await Eyes.shutdown()

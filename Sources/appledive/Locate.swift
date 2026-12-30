@@ -1,0 +1,217 @@
+import Foundation
+
+/// Cascade locator: find a UI element by natural-language description.
+///
+/// Order matters — cheapest and most precise first:
+///   1. AX  — snapshot tree names + bounds. Instant, exact, returns a ref
+///      that headless actions can use directly. Covers ~all labeled native UI.
+///   2. OCR — Vision text boxes + fuzzy match. Covers labeled web/canvas UI
+///      where the AX tree is sparse or untrustworthy. Benchmark: 86% precision
+///      when it fires, ~18% coverage alone — hence it's second, not first.
+///   3. fm  — on-device VLM grounding. Benchmark (benchmarks/ground.py): 0/38
+///      hits — AFM does not do coordinate regression. Kept behind
+///      `useModel` for experimentation; the harness agent's own vision on
+///      `look` images is the real fallback for unlabeled targets.
+enum Locate {
+
+    struct Hit: Sendable {
+        /// "ax" | "ocr" | "model"
+        var via: String
+        /// AX ref when found through the accessibility tree.
+        var ref: String?
+        /// Window-relative point in screen points (best-effort for AX hits on
+        /// apps with content-space bounds; exact for OCR/model pixel hits).
+        var x: Double
+        var y: Double
+        var label: String
+        /// 0...1 self-reported confidence.
+        var confidence: Double
+        var windowId: String?
+        /// Temp screenshot path the caller must delete (ocr/model paths only).
+        var shotPath: String?
+    }
+
+    // MARK: - text matching
+
+    static func normalize(_ s: String) -> [String] {
+        s.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// Token-coverage + containment score in [0,1].
+    static func similarity(_ target: String, _ candidate: String) -> Double {
+        let t = normalize(target)
+        let cTokens = normalize(candidate)
+        let cSet = Set(cTokens)
+        guard !t.isEmpty, !cSet.isEmpty else { return 0 }
+        let tSet = Set(t)
+        let coverage = Double(tSet.intersection(cSet).count) / Double(tSet.count)
+        let tn = t.joined(separator: " ")
+        let cn = cTokens.joined(separator: " ")
+        var seq = 0.0
+        if tn.count >= 4, cn.count >= 4 {
+            seq = levenshteinRatio(tn, cn)
+        }
+        let contains = cn.contains(tn) || tn.contains(cn) ? 0.95 : 0.0
+        return max(coverage, seq, contains)
+    }
+
+    /// Normalized Levenshtein similarity (1 - dist/maxLen).
+    static func levenshteinRatio(_ a: String, _ b: String) -> Double {
+        let aa = Array(a), bb = Array(b)
+        guard !aa.isEmpty, !bb.isEmpty else { return 0 }
+        var prev = Array(0...bb.count)
+        for i in 1...aa.count {
+            var cur = [i] + Array(repeating: 0, count: bb.count)
+            for j in 1...bb.count {
+                let cost = aa[i - 1] == bb[j - 1] ? 0 : 1
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            prev = cur
+        }
+        return 1.0 - Double(prev[bb.count]) / Double(max(aa.count, bb.count))
+    }
+
+    // MARK: - cascade
+
+    /// Locate `target` in `app`. Returns nil when nothing matches.
+    /// `useModel` enables the fm-VLM last resort (measured ~0% on UI grounding;
+    /// off by default).
+    static func find(
+        app: String,
+        target: String,
+        maxSide: Int = 1600,
+        useModel: Bool = false
+    ) async throws -> Hit? {
+        if let hit = try await viaAX(app: app, target: target) { return hit }
+        if let hit = try await viaOCR(app: app, target: target, maxSide: maxSide) {
+            return hit
+        }
+        if useModel {
+            return try await viaModel(app: app, target: target, maxSide: maxSide)
+        }
+        return nil
+    }
+
+    // MARK: 1. accessibility tree
+
+    private struct AXElement {
+        var ref: String
+        var role: String
+        var name: String
+        var x: Double, y: Double, w: Double, h: Double
+    }
+
+    private static func viaAX(app: String, target: String) async throws -> Hit? {
+        guard let data = try await Desktop.data(
+            ["snapshot", "-i", "--include-bounds", "--app", app], timeout: 30
+        ) as? [String: Any],
+            let tree = data["tree"] as? [String: Any] else { return nil }
+
+        // Window rect for window-relative coords (tree.bounds mirrors it).
+        var wx = 0.0, wy = 0.0
+        if let b = tree["bounds"] as? [String: Any] {
+            wx = b["x"] as? Double ?? 0
+            wy = b["y"] as? Double ?? 0
+        }
+        var windowId: String?
+        if let wins = try? await Desktop.data(["list-windows", "--app", app]) as? [[String: Any]],
+           let win = Capture.pickWindow(wins, app: app) {
+            windowId = win["id"] as? String
+        }
+
+        var elements: [AXElement] = []
+        func walk(_ node: [String: Any]) {
+            if let ref = node["ref_id"] as? String,
+               let name = node["name"] as? String, !name.isEmpty,
+               let b = node["bounds"] as? [String: Any],
+               let w = b["width"] as? Double, let h = b["height"] as? Double,
+               w >= 8, h >= 8 {
+                elements.append(AXElement(
+                    ref: ref,
+                    role: node["role"] as? String ?? "",
+                    name: name,
+                    x: b["x"] as? Double ?? 0, y: b["y"] as? Double ?? 0,
+                    w: w, h: h
+                ))
+            }
+            for child in node["children"] as? [[String: Any]] ?? [] { walk(child) }
+        }
+        walk(tree)
+
+        var best: (score: Double, el: AXElement)?
+        for el in elements {
+            // Try the name and name+role phrasing ("bold checkbox").
+            let s = max(
+                similarity(target, el.name),
+                similarity("\(target) \(el.role)", el.name),
+                similarity(target, "\(el.role) \(el.name)")
+            )
+            if s >= 0.55, s > (best?.score ?? -1) { best = (s, el) }
+        }
+        guard let (score, el) = best else { return nil }
+        return Hit(
+            via: "ax", ref: el.ref,
+            x: el.x + el.w / 2 - wx, y: el.y + el.h / 2 - wy,
+            label: "\(el.role) \"\(el.name)\"",
+            confidence: score, windowId: windowId, shotPath: nil
+        )
+    }
+
+    // MARK: 2. OCR text boxes
+
+    private static func viaOCR(
+        app: String, target: String, maxSide: Int
+    ) async throws -> Hit? {
+        let shot = try await Capture.screenshot(app: app, screen: nil, maxSide: maxSide)
+        defer { try? FileManager.default.removeItem(atPath: shot.path) }
+        guard shot.windowId != nil, shot.windowWidth > 0 else { return nil }
+
+        let lines: [OCR.Line]
+        do {
+            lines = try OCR.recognize(pngAt: shot.path)
+        } catch {
+            return nil
+        }
+        var best: (score: Double, line: OCR.Line)?
+        for line in lines where line.text.count >= 2 {
+            let s = similarity(target, line.text)
+            if s >= 0.6, s > (best?.score ?? -1) { best = (s, line) }
+        }
+        guard let (score, line) = best else { return nil }
+        let s = Capture.scale(of: shot)
+        return Hit(
+            via: "ocr", ref: nil,
+            x: (line.x + line.w / 2) / s,
+            y: (line.y + line.h / 2) / s,
+            label: "\"\(line.text)\"",
+            confidence: score, windowId: shot.windowId, shotPath: nil
+        )
+    }
+
+    // MARK: 3. on-device model (opt-in)
+
+    private static func viaModel(
+        app: String, target: String, maxSide: Int
+    ) async throws -> Hit? {
+        let shot = try await Capture.screenshot(app: app, screen: nil, maxSide: maxSide)
+        guard shot.windowId != nil, shot.windowWidth > 0 else {
+            try? FileManager.default.removeItem(atPath: shot.path)
+            return nil
+        }
+        guard let hit = try await Eyes.ground(target, in: shot.path) else {
+            try? FileManager.default.removeItem(atPath: shot.path)
+            return nil
+        }
+        let (rx, ry) = Capture.windowRelativePoint(
+            x: Double(hit.x), y: Double(hit.y), in: shot
+        )
+        return Hit(
+            via: "model", ref: nil, x: rx, y: ry,
+            label: hit.label.isEmpty ? target : hit.label,
+            confidence: hit.confidence, windowId: shot.windowId,
+            shotPath: shot.path // caller deletes
+        )
+    }
+}

@@ -119,7 +119,7 @@ no args, stdio transport.
 | `look` | Screenshot → image + optional on-device answer (`question`). Downscaled to `maxSide` px (default 1600) |
 | `snapshot` | Accessibility tree with `@ref` ids — the cheap path |
 | `find` | Search the AX tree by role/name/text/value |
-| `locate` | Ground a description → window-relative point + confidence, **without clicking** |
+| `locate` | Find element by description — cascade: AX fuzzy-match (returns `ref`) → Vision OCR text match → optional VLM (`model=true`). Does not click |
 | `ocr` | All visible text via on-device Vision OCR, with pixel bounding boxes — deterministic, ~ms, no model |
 | `decide` | Ask the on-device model a question about the screen — private, free |
 
@@ -127,7 +127,7 @@ no args, stdio transport.
 
 | Tool | What it does |
 |---|---|
-| `click` | By `ref`, or `app`+`target` (on-device grounding), or `app`+`x`,`y` (window-relative points). `double`, `button` supported |
+| `click` | By `ref`, or `app`+`target` (locate cascade — AX ref click when possible, else pixel), or `app`+`x`,`y`. `double`, `button` supported |
 | `type` | Text into a `ref`; `submit=true` presses Return |
 | `press` | Key combos; destructive combos need `force=true` |
 | `scroll` | Scroll an element by ref |
@@ -140,13 +140,33 @@ no args, stdio transport.
 | `open` | Launch app (no activate), URL (`open -g`), or file path |
 | `policy` | Show effective consent policy, per-app mode |
 
-## How pixel grounding works
+## How locate works — measured, not guessed
 
-`fm respond --schema` returns structured `{found, x, y, confidence, label}` —
-no prompt parsing. Pixel → window-relative points via actual geometry
-(scaled pixel width ÷ window bounds width = scale; no Retina assumptions),
-then `agent-desktop mouse-click --window-id w-N --window-xy x,y` — headless,
-doesn't raise the window or move the pointer.
+`benchmarks/ground.py` scores each strategy against AX-tree ground truth on
+real windows (Safari web content, TextEdit). Results on this machine:
+
+| Strategy | Located | Hit | Notes |
+|---|---|---|---|
+| AX fuzzy-match | ~all labeled controls | ~100% | instant, returns a `ref` — the primary path |
+| Vision OCR + text match | ~18% of targets | **86%** (6/7) | deterministic, ~0.5s per window |
+| fm/AFM VLM grounding | **0/38** | 0% | AFM does captioning/OCR-level vision, **not coordinate regression** — schema, normalized coords, and grid-prompting all failed |
+
+Consequences baked into the design:
+
+- `locate`/`click target` cascade **AX → OCR → (opt-in) model**. An AX hit
+  upgrades to a semantic ref click — better than any pixel.
+- `fm` is kept for what it's actually good at: screen **comprehension**
+  (`decide`, `look` + `question`) — ~0.5s warm via the persistent
+  `fm serve` endpoint it now spawns lazily (falls back to `fm respond`).
+- For unlabeled/canvas targets the real grounder is **the harness agent
+  itself**: `look` returns the image; frontier multimodal models localize
+  far better than AFM. appledive's job is handing them clean pixels +
+  deterministic text boxes, which it now does.
+- Pixel → window-point mapping uses measured geometry (pixel width ÷ window
+  bounds width), never Retina assumptions. Headless `mouse-click
+  --window-id --window-xy` — no focus theft.
+
+Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`.
 
 ## Policy & safety
 
@@ -169,7 +189,10 @@ doesn't raise the window or move the pointer.
   through recorded snapshots, so per-app rules apply to `click @ref` too.
 
 - **Audit log** — every mutating call appends a JSONL record
-  (timestamp, tool, app, detail, outcome) to `~/.local/state/appledive/audit.jsonl`.
+  (timestamp, tool, app, MCP client name, detail, outcome) to
+  `~/.local/state/appledive/audit.jsonl`. The client name comes from the
+  initialize handshake (`clientInfo`), so Devin/Grok/Antigravity calls are
+  distinguishable.
 - Destructive key combos (`cmd+q`, `cmd+shift+q`, empty-trash chords) require
   `force=true`.
 
@@ -205,10 +228,9 @@ Smoke test over stdio (JSON-RPC, newline-delimited):
   `LanguageModelSession` + `@Generable` behind the same interface.
 - **Native AX + ScreenCaptureKit** — drop the agent-desktop dependency once
   the semantics are proven.
-- **Consent v2** — MCP elicitation prompts for risky steps (the localdive
-  pattern), per-agent identity/permissions, live "who's connected" surface.
-- **`fm serve`** — persistent Chat-Completions endpoint to amortize model
-  cold-start across calls.
+- **Consent v2** — per-agent policy (clientInfo is captured; rules don't key
+  on it yet), MCP elicitation prompts for risky steps (the localdive
+  pattern), live "who's connected" surface.
 - **Drag via AX** — `AXUIElement` drag actions where apps support them,
   avoiding `--headed` entirely.
 

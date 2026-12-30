@@ -164,7 +164,9 @@ enum Policy {
     // MARK: - Audit log
 
     /// Append one JSONL record per mutating tool call.
-    static func audit(tool: String, app: String?, detail: String, outcome: String) {
+    /// `agent` is the MCP client name from the initialize handshake
+    /// (e.g. "devin", "claude-code") when known.
+    static func audit(tool: String, app: String?, agent: String? = nil, detail: String, outcome: String) {
         let cfg = loadConfig()
         let path: String?
         switch cfg.auditLog {
@@ -185,6 +187,7 @@ enum Policy {
             "ts": ISO8601DateFormatter().string(from: Date()),
             "tool": tool,
             "app": app ?? NSNull(),
+            "agent": agent ?? NSNull(),
             "detail": String(detail.prefix(300)),
             "outcome": outcome,
         ]
