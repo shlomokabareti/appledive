@@ -8,10 +8,11 @@ import Foundation
 ///   2. OCR — Vision text boxes + fuzzy match. Covers labeled web/canvas UI
 ///      where the AX tree is sparse or untrustworthy. Benchmark: 86% precision
 ///      when it fires, ~18% coverage alone — hence it's second, not first.
-///   3. fm  — on-device VLM grounding. Benchmark (benchmarks/ground.py): 0/38
-///      hits — AFM does not do coordinate regression. Kept behind
-///      `useModel` for experimentation; the harness agent's own vision on
-///      `look` images is the real fallback for unlabeled targets.
+///   3. model — local specialist VLM (LFM3-VL-2B-ComputerUse via llama.cpp,
+///      lazy-spawned; benchmark 73% @ ~1.4s) with fm/AFM as last resort
+///      (measured 0/38 — kept only for experimentation). Off by default via
+///      `useModel`; the harness agent's own vision on `look` remains the
+///      real fallback for unlabeled targets.
 enum Locate {
 
     struct Hit: Sendable {
@@ -76,8 +77,8 @@ enum Locate {
     // MARK: - cascade
 
     /// Locate `target` in `app`. Returns nil when nothing matches.
-    /// `useModel` enables the fm-VLM last resort (measured ~0% on UI grounding;
-    /// off by default).
+    /// `useModel` enables the VLM last resort (local specialist grounder,
+    /// then fm); off by default.
     static func find(
         app: String,
         target: String,
@@ -190,7 +191,7 @@ enum Locate {
         )
     }
 
-    // MARK: 3. on-device model (opt-in)
+    // MARK: 3. specialist VLM (opt-in)
 
     private static func viaModel(
         app: String, target: String, maxSide: Int
@@ -200,18 +201,32 @@ enum Locate {
             try? FileManager.default.removeItem(atPath: shot.path)
             return nil
         }
-        guard let hit = try await Eyes.ground(target, in: shot.path) else {
+        // Primary: local specialist grounder (LFM3-VL-2B-ComputerUse).
+        // Fallback: fm/AFM (measured 0% on grounding, kept for completeness).
+        var point: (Double, Double)?
+        var confidence = 0.7, label = target
+        if let g = await Grounder.ground(
+            target, in: shot.path,
+            pixelWidth: shot.pixelWidth, pixelHeight: shot.pixelHeight
+        ) {
+            point = Capture.windowRelativePoint(x: g.x, y: g.y, in: shot)
+            confidence = g.confidence
+            if !g.label.isEmpty { label = g.label }
+        } else if let hit = try await Eyes.ground(target, in: shot.path) {
+            point = Capture.windowRelativePoint(
+                x: Double(hit.x), y: Double(hit.y), in: shot
+            )
+            confidence = hit.confidence
+            if !hit.label.isEmpty { label = hit.label }
+        }
+        guard let (rx, ry) = point else {
             try? FileManager.default.removeItem(atPath: shot.path)
             return nil
         }
-        let (rx, ry) = Capture.windowRelativePoint(
-            x: Double(hit.x), y: Double(hit.y), in: shot
-        )
         return Hit(
             via: "model", ref: nil, x: rx, y: ry,
-            label: hit.label.isEmpty ? target : hit.label,
-            confidence: hit.confidence, windowId: shot.windowId,
-            shotPath: shot.path // caller deletes
+            label: label, confidence: confidence,
+            windowId: shot.windowId, shotPath: shot.path // caller deletes
         )
     }
 }

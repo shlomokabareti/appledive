@@ -221,6 +221,7 @@ func registerTools(on server: Server) async {
         agent-desktop: \(jsonText(adData))
 
         eyes (fm / Foundation Models): \(fmLine)
+        grounder (LFM3-VL-2B-ComputerUse): \(Grounder.isConfigured() ? "configured (llama-server, lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL or install GGUFs")
         policy: global=\(Policy.globalMode.rawValue), headed=\(Policy.headedEnabled), \
         allowApps=\(cfg.allowApps?.joined(separator: ",") ?? "*"), \
         denyApps=\(cfg.denyApps?.joined(separator: ",") ?? "-"), \
@@ -340,14 +341,14 @@ func registerTools(on server: Server) async {
             description: """
             Find a UI element by description — does NOT click. Cascade: AX tree
             fuzzy-match (returns a usable `ref`) → on-device OCR text match →
-            optional on-device VLM (`model=true`, measured unreliable for UI
-            grounding). Returns the best hit with window-relative points.
+            optional local specialist VLM (`model=true`, LFM3-VL-2B-ComputerUse
+            via llama.cpp — benchmark 73% @ ~1.4s). Returns window-relative points.
             """,
             inputSchema: schema([
                 "app": appProp,
                 "target": prop("string", "Natural-language description, e.g. \"the Sign in button\""),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Also try on-device VLM grounding as last resort (slow, low accuracy)"),
+                "model": prop("boolean", "Also try local specialist VLM grounding as last resort (LFM3-VL-2B via llama.cpp, ~1.4s)"),
             ], required: ["app", "target"])
         ),
         arguments: LocateArgs.self
@@ -426,7 +427,7 @@ func registerTools(on server: Server) async {
                 "button": prop("string", "Mouse button for pixel clicks: left, right, middle"),
                 "double": prop("boolean", "Double-click"),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Allow on-device VLM grounding as last resort for target"),
+                "model": prop("boolean", "Allow local specialist VLM grounding as last resort for target (LFM3-VL-2B via llama.cpp)"),
             ])
         ),
         arguments: ClickArgs.self

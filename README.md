@@ -149,7 +149,8 @@ real windows (Safari web content, TextEdit). Results on this machine:
 |---|---|---|---|
 | AX fuzzy-match | ~all labeled controls | ~100% | instant, returns a `ref` — the primary path |
 | Vision OCR + text match | ~18% of targets | **86%** (6/7) | deterministic, ~0.5s per window; blind to icon-only toolbars |
-| UI-TARS-7B-DPO-4bit (MLX) | 15/15 | **67%** (10/15) TextEdit | specialist GUI model, ~11s/call — opt-in only |
+| **LFM3-VL-2B-ComputerUse** (llama.cpp) | 13/15 | **73%** (11/15) TextEdit | specialist GUI model, **~1.4s** — the model tier |
+| UI-TARS-7B-DPO-4bit (MLX) | 15/15 | 67% (10/15) TextEdit | specialist GUI model, ~11s/call — slower, heavier |
 | Qwen3-VL-2B-4bit (MLX) | most | 17% | generalist VLM, ~2-3s |
 | ShowUI-2B-4bit (MLX) | ~1/15 | ~0% | needs its native prompt format; deprioritized |
 | fm/AFM VLM grounding | **0/38** | 0% | AFM does captioning/OCR-level vision, **not coordinate regression** — schema, normalized coords, and grid-prompting all failed |
@@ -158,6 +159,14 @@ Consequences baked into the design:
 
 - `locate`/`click target` cascade **AX → OCR → (opt-in) model**. An AX hit
   upgrades to a semantic ref click — better than any pixel.
+- The model tier is **LFM3-VL-2B-ComputerUse** (Liquid AI fine-tune, GGUF via
+  `llama-server`) — measured best-in-class locally: 73% @ ~1.4s on TextEdit,
+  beating UI-TARS-7B (67% @ 11.4s) at a third the size. `Grounder.swift`
+  lazy-spawns `llama-server` on first `model=true` call (ports 8766-8770,
+  adopts an already-running compatible server), parses the model's four
+  observed coordinate formats, and falls back to `fm` grounding if the
+  server can't start. `APPLEDIVE_GROUND_URL` points at any compatible
+  OpenAI-style endpoint instead.
 - `fm` is kept for what it's actually good at: screen **comprehension**
   (`decide`, `look` + `question`) — ~0.5s warm via the persistent
   `fm serve` endpoint it now spawns lazily (falls back to `fm respond`).
@@ -165,18 +174,35 @@ Consequences baked into the design:
   itself**: `look` returns the image; frontier multimodal models localize
   far better than AFM. appledive's job is handing them clean pixels +
   deterministic text boxes, which it now does.
-- A **specialist local VLM works**: UI-TARS-7B-DPO-4bit hit 67% on
-  TextEdit toolbar targets (vs 17% for generalist Qwen3-VL-2B, 0% for
-  AFM) — but at ~11s/call it stays an opt-in engine behind `mlx_vlm.server`,
-  never the default. Liquid AI's LFM3-VL-2B-ComputerUse (claims ~90%
-  ScreenSpot_v2, macOS ~95%) is the efficiency candidate to evaluate when
-  local grounding is actually needed — it still requires GPU serving, so
-  Apple's native stack remains the default.
+- Specialist local VLMs are now **measured and ranked**: LFM3-VL-2B-CU is
+  the shipped model tier; UI-TARS-7B remains a heavier alternative behind
+  `mlx_vlm.server`. Neither is a default — AX+OCR+harness vision cover the
+  common case for free.
 - Pixel → window-point mapping uses measured geometry (pixel width ÷ window
   bounds width), never Retina assumptions. Headless `mouse-click
   --window-id --window-xy` — no focus theft.
 
-Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`.
+Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`
+(engines: `ocr`, `lfmc` for the shipped LFM3 grounder, `uitars`, `showui`,
+`mlx`, `fm`).
+
+### Grounder setup (optional)
+
+The model tier needs two GGUFs (~1.5 GB) from
+<https://huggingface.co/Uddipan242/LFM3-VL-2B-ComputerUse> (`gguf/` dir):
+
+```bash
+mkdir -p ~/.local/share/appledive/models
+curl -L -o ~/.local/share/appledive/models/LFM3-VL-2B-ComputerUse-Q4_K_M.gguf \
+  https://huggingface.co/Uddipan242/LFM3-VL-2B-ComputerUse/resolve/main/gguf/LFM3-VL-2B-ComputerUse-Q4_K_M.gguf
+curl -L -o ~/.local/share/appledive/models/mmproj-LFM3-VL-2B-ComputerUse-F16.gguf \
+  https://huggingface.co/Uddipan242/LFM3-VL-2B-ComputerUse/resolve/main/gguf/mmproj-LFM3-VL-2B-ComputerUse-F16.gguf
+brew install llama.cpp   # provides /opt/homebrew/bin/llama-server
+```
+
+First `model=true` call lazy-spawns `llama-server` (~25s model load once);
+subsequent calls ~1.4s. `APPLEDIVE_GROUND_URL=http://127.0.0.1:PORT` uses an
+already-running compatible server instead of spawning.
 
 ## Policy & safety
 
@@ -224,6 +250,7 @@ Env vars:
 | `APPLEDIVE_MODE` | config/`act` | `readonly` disables all mutations |
 | `APPLEDIVE_HEADED` | unset | `1` enables physical-input tools (`drag`) |
 | `APPLEDIVE_AD_BIN` | auto-detect | Override agent-desktop binary path |
+| `APPLEDIVE_GROUND_URL` | unset | OpenAI-compatible grounder endpoint; unset = lazy-spawn llama-server with local GGUFs |
 
 ## Development
 
@@ -252,11 +279,11 @@ Smoke test over stdio (JSON-RPC, newline-delimited):
 - **Consent v2 (partial)** — per-agent policy rules shipped (tighten-only,
   keyed on `clientInfo.name`). Remaining: MCP elicitation prompts for risky
   steps (the localdive pattern) and a live "who's connected" surface.
-- **Local specialist grounder** — wire an opt-in `mlx_vlm.server` endpoint
-  (UI-TARS-7B-DPO-4bit verified at 67%; evaluate Liquid
-  LFM3-VL-2B-ComputerUse for the efficiency win) as a third locate tier.
-  Only worth it for offline/no-harness use — the CLI agent's own vision
-  beats every local option measured.
+- **Grounder hardening** — LFM3-VL-2B-CU shipped as the model tier (73%
+  measured). Remaining: Q8_0 quant if Q4_K_M shows artifacts (model card
+  flags `smoke_passed: false`), SAM 3 segmentation as an alternate
+  primitive if point-grounding plateaus (needs Xcode 27 + HF gate), and
+  trying `model=true` by default for apps where AX+OCR coverage is poor.
 - **Drag via AX** — `AXUIElement` drag actions where apps support them,
   avoiding `--headed` entirely.
 

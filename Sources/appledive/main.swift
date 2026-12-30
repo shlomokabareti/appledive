@@ -35,3 +35,4 @@ do {
     exit(1)
 }
 await Eyes.shutdown()
+await Grounder.shutdown()
