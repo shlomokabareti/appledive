@@ -1,9 +1,9 @@
 # CoreAI (.aimodel) experiment — state & reproduction
 
-Date: 2026-12-30. Repo clone: `/tmp/coreai-models` (github.com/apple/coreai-models,
+Date: 2026-12-30. Repo clone: `~/Projects/coreai-models` (github.com/apple/coreai-models,
 shallow), branch `lfm3-vl-port` holds the LFM3 port (commit e052430).
-**/tmp is ephemeral — relocate the clone (e.g. `~/Projects/coreai-models-lfm3`)
-before relying on it.**
+.venv editable path was re-pointed after the move; `swift build` may need a
+rebuild if `.build` paths are stale.
 
 ## What works today
 
@@ -15,8 +15,8 @@ before relying on it.**
 
 ## LFM3-VL-2B-ComputerUse → .aimodel — DONE, validated
 
-Bundle: `/tmp/lfm3-vlm-export-windowed/lfm3_vl_2b_computeruse`
-Export: `cd /tmp/coreai-models && .venv/bin/python -m coreai_models.vlm.export lfm3-vl --output-dir <dir>`
+Bundle: `~/.local/share/appledive/models/lfm3-vlm-windowed/lfm3_vl_2b_computeruse`
+Export: `cd ~/Projects/coreai-models && .venv/bin/python -m coreai_models.vlm.export lfm3-vl --output-dir <dir>`
 Serve: `llm-server --model <bundle> --port 8082 --server-model-name lfm3_vl_coreai`
 
 ### Grounding benchmark — TextEdit, 10 targets, edge-padded 1024² input
