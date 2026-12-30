@@ -83,6 +83,27 @@ Reproduce: `python3 benchmarks/ground.py --app TextEdit --engine lfmcoreai --tar
 | text decoder, **S=600 > window** | cosine 0.99986, max\|diff\| 0.25 — uniform bf16 noise, no boundary-concentrated error |
 | window mask semantics | analytically identical to HF `sliding_window_overlay` (`kv > q−256` ⟺ `q−k < 256`) |
 
+### Adversarial battery (4bit+int4-vision bundle, :8085)
+
+~50 hostile requests, zero crashes/hangs/wrong-image results:
+
+- **Context**: 4087-token image prompt OK; +9 tokens → clean 400;
+  decode-to-limit stops exactly at 4096 total; 3913-token text prompt OK.
+- **Images**: 8×8, 4000×3000, 6000×200 panorama, noise, stripes, black —
+  all 200; truncated PNG degrades gracefully; garbage bytes → clean 400;
+  corrupt base64 / http URL / wrong shape → clean 400s.
+- **Correctness**: red vs blue solid images interleaved → model sees the
+  right color each time (int4 vision features are sane even on noise —
+  "television static", not gibberish); deterministic at temp=0; two
+  images in one message both encoded (~2×1024 tokens) and perceived.
+- **Load**: 10 concurrent mixed image requests all 200 (~13s wall);
+  prefix cache shares correctly across identical-image requests.
+- **API laxness (upstream nits, not port bugs)**: `messages: []` → 200
+  with degenerate prompt; malformed content parts silently skipped;
+  `n>1` returns 1 choice; thinking trace can consume the whole
+  `max_tokens` budget leaving `content` empty (`reasoning_content`
+  carries the trace — give it headroom).
+
 ### Port architecture (all in `lfm3-vl-port` branch)
 
 - `models/macos/lfm3.py` (~975 lines): hybrid decoder — Lfm3ShortConv
