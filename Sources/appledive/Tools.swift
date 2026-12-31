@@ -221,7 +221,7 @@ func registerTools(on server: Server) async {
         agent-desktop: \(jsonText(adData))
 
         eyes (fm / Foundation Models): \(fmLine)
-        grounder (LFM3-VL-2B-ComputerUse): \(Grounder.isConfigured() ? "configured (\(ProcessInfo.processInfo.environment["APPLEDIVE_GROUND_BACKEND"] == "coreai" ? "coreai llm-server" : "llama-server"), lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL/BACKEND or install GGUFs")
+        grounder (LFM3-VL-2B-ComputerUse): \(Grounder.isConfigured() ? "configured (CoreAI llm-server, lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL or export a CoreAI bundle")
         policy: global=\(Policy.globalMode.rawValue), headed=\(Policy.headedEnabled), \
         allowApps=\(cfg.allowApps?.joined(separator: ",") ?? "*"), \
         denyApps=\(cfg.denyApps?.joined(separator: ",") ?? "-"), \
@@ -342,14 +342,14 @@ func registerTools(on server: Server) async {
             Find a UI element by description — does NOT click. Cascade: AX tree
             fuzzy-match (returns a usable `ref`) → on-device OCR text match →
             optional local specialist VLM (`model=true`, LFM3-VL-2B-ComputerUse
-            via CoreAI llm-server or llama.cpp — benchmark 83% @ ~2s). Returns
+            via CoreAI llm-server — benchmark 83% @ ~2s). Returns
             window-relative points.
             """,
             inputSchema: schema([
                 "app": appProp,
                 "target": prop("string", "Natural-language description, e.g. \"the Sign in button\""),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Also try local specialist VLM grounding as last resort (LFM3-VL-2B via CoreAI/llama.cpp, ~2s)"),
+                "model": prop("boolean", "Also try local specialist VLM grounding as last resort (LFM3-VL-2B via CoreAI, ~2s)"),
             ], required: ["app", "target"])
         ),
         arguments: LocateArgs.self
@@ -428,7 +428,7 @@ func registerTools(on server: Server) async {
                 "button": prop("string", "Mouse button for pixel clicks: left, right, middle"),
                 "double": prop("boolean", "Double-click"),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Allow local specialist VLM grounding as last resort for target (LFM3-VL-2B via CoreAI/llama.cpp)"),
+                "model": prop("boolean", "Allow local specialist VLM grounding as last resort for target (LFM3-VL-2B via CoreAI)"),
             ])
         ),
         arguments: ClickArgs.self

@@ -1,25 +1,20 @@
 import Foundation
 
-/// Local specialist GUI-grounding VLM: Liquid AI LFM3-VL-2B-ComputerUse.
+/// Local specialist GUI-grounding VLM: Liquid AI LFM3-VL-2B-ComputerUse
+/// served by CoreAI `llm-server` (.aimodel bundle, int4 decoder+vision).
 ///
-/// Two backends, same OpenAI-compatible request shape:
-///   - CoreAI `llm-server` (.aimodel bundle, int4 decoder+vision):
-///     benchmarks/ground.py measured 25/30 hits at ~2s. Uses SSE streaming
-///     with early-abort at the first coordinate match, and un-pads the
-///     server-side 1024px `pad` image strategy back to image space.
-///   - `llama-server` (GGUF + mmproj): 23/30 at ~3s. Non-streaming.
+/// benchmarks/ground.py measured 25/30 hits at ~2s — vs llama.cpp GGUF
+/// 23/30 at ~3s. Streams SSE with early-abort at the first coordinate
+/// match, and un-pads the server-side 1024px `pad` image strategy back
+/// to image space.
 ///
-/// Enable the CoreAI backend with APPLEDIVE_GROUND_BACKEND=coreai (lazy
-/// spawns llm-server from ~/Projects/coreai-models when the bundle is
-/// present), or point APPLEDIVE_GROUND_URL at any running server — the
-/// backend is auto-detected from /v1/models. APPLEDIVE_COREAI_SERVER and
-/// APPLEDIVE_COREAI_BUNDLE override the binary/bundle paths.
+/// Enable with APPLEDIVE_GROUND_BACKEND=coreai (lazy-spawns llm-server
+/// from ~/Projects/coreai-models when the bundle is present), or point
+/// APPLEDIVE_GROUND_URL at any running CoreAI server — APPLEDIVE_COREAI_SERVER
+/// and APPLEDIVE_COREAI_BUNDLE override the binary/bundle paths.
 ///
-/// Model files (download once):
-///   ~/.local/share/appledive/models/LFM3-VL-2B-ComputerUse-Q4_K_M.gguf
-///   ~/.local/share/appledive/models/mmproj-LFM3-VL-2B-ComputerUse-F16.gguf
-/// from https://huggingface.co/Uddipan242/LFM3-VL-2B-ComputerUse (gguf/)
-/// CoreAI bundles are exported by lfm3-vl-coreai/scripts/export.sh.
+/// Bundle exported by lfm3-vl-coreai/scripts/export.sh; lands at
+/// ~/.local/share/appledive/models/lfm3-vlm-4bit-vq/lfm3_vl_2b_computeruse.
 enum Grounder {
 
     struct Hit: Sendable {
@@ -32,28 +27,17 @@ enum Grounder {
 
     // MARK: - server lifecycle
 
-    private enum Backend: Sendable {
-        case llamaCpp
-        case coreai
-    }
-
     private actor Server {
         static let shared = Server()
 
         private var process: Process?
         private var baseURL: String?
-        private var backend: Backend = .llamaCpp
-        private var modelName = "lfm3cu"
+        private var modelName = "lfm3_vl_coreai"
         private var probed = false
 
-        private static let candidatePorts = [8766, 8767, 8768, 8769, 8770]
         private static let coreaiPorts = [8790, 8791, 8792, 8793, 8794]
         private static let modelDir = NSHomeDirectory()
             + "/.local/share/appledive/models"
-        private static let modelGGUF = modelDir
-            + "/LFM3-VL-2B-ComputerUse-Q4_K_M.gguf"
-        private static let mmprojGGUF = modelDir
-            + "/mmproj-LFM3-VL-2B-ComputerUse-F16.gguf"
         /// Preferred CoreAI bundle first (int4 decoder + int4 vision).
         static let coreaiBundleCandidates = [
             "lfm3-vlm-4bit-vq/lfm3_vl_2b_computeruse",
@@ -63,48 +47,22 @@ enum Grounder {
         ].map { modelDir + "/" + $0 }
         private static let coreaiModelName = "lfm3_vl_coreai"
 
-        /// Resolve the endpoint. APPLEDIVE_GROUND_URL wins and the backend
-        /// is auto-detected from /v1/models; APPLEDIVE_GROUND_BACKEND=coreai
-        /// forces the CoreAI spawn path; otherwise lazy-spawn llama-server
-        /// when the binary and GGUFs are present.
+        /// Resolve the endpoint. APPLEDIVE_GROUND_URL wins (must probe as a
+        /// CoreAI vision server); APPLEDIVE_GROUND_BACKEND=coreai (or unset,
+        /// since it is the only backend) lazy-spawns llm-server.
         private func ensure() async -> String? {
             if probed { return baseURL }
             probed = true
             if let env = ProcessInfo.processInfo.environment["APPLEDIVE_GROUND_URL"],
                !env.isEmpty {
-                if let probe = await probeModels(base: env) {
-                    backend = probe.isCoreAI ? .coreai : .llamaCpp
-                    baseURL = env
-                    modelName = probe.modelName ?? modelName
-                } else {
-                    backend = .llamaCpp
-                    baseURL = env
-                }
+                guard let probe = await probeModels(base: env),
+                      probe.isCoreAI, probe.hasVision
+                else { return nil }
+                modelName = probe.modelName ?? Self.coreaiModelName
+                baseURL = env
                 return baseURL
             }
-            if ProcessInfo.processInfo.environment["APPLEDIVE_GROUND_BACKEND"] == "coreai" {
-                return await ensureCoreAI()
-            }
-            guard FileManager.default.isExecutableFile(
-                    atPath: "/opt/homebrew/bin/llama-server"),
-                  FileManager.default.fileExists(atPath: Self.modelGGUF),
-                  FileManager.default.fileExists(atPath: Self.mmprojGGUF)
-            else { return nil }
-            for p in Self.candidatePorts {
-                // Adopt an already-running compatible server first — llama.cpp
-                // children can outlive the appledive process that spawned them.
-                if await servesLFM3(port: p) {
-                    backend = .llamaCpp
-                    baseURL = "http://127.0.0.1:\(p)"
-                    return baseURL
-                }
-                if await spawn(port: p) {
-                    backend = .llamaCpp
-                    baseURL = "http://127.0.0.1:\(p)"
-                    return baseURL
-                }
-            }
-            return nil
+            return await ensureCoreAI()
         }
 
         /// CoreAI llm-server: adopt a running server on the candidate ports,
@@ -115,13 +73,11 @@ enum Grounder {
             else { return nil }
             for p in Self.coreaiPorts {
                 if await servesCoreAI(port: p) {
-                    backend = .coreai
                     modelName = await probeModelName(port: p) ?? Self.coreaiModelName
                     baseURL = "http://127.0.0.1:\(p)"
                     return baseURL
                 }
                 if await spawnCoreAI(binary: binary, bundle: bundle, port: p) {
-                    backend = .coreai
                     modelName = Self.coreaiModelName
                     baseURL = "http://127.0.0.1:\(p)"
                     return baseURL
@@ -230,47 +186,6 @@ enum Grounder {
             await probeModels(base: "http://127.0.0.1:\(p)")?.modelName
         }
 
-        /// True when the port serves an OpenAI endpoint whose model list
-        /// mentions our GGUF (avoids adopting unrelated servers).
-        private func servesLFM3(port p: Int) async -> Bool {
-            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(p)/v1/models")!)
-            req.timeoutInterval = 2
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let models = obj["models"] as? [[String: Any]] ?? obj["data"] as? [[String: Any]]
-            else { return false }
-            return models.contains {
-                (($0["name"] as? String) ?? ($0["id"] as? String) ?? "")
-                    .localizedCaseInsensitiveContains("lfm3")
-            }
-        }
-
-        private func spawn(port p: Int) async -> Bool {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/llama-server")
-            proc.arguments = [
-                "-m", Self.modelGGUF,
-                "--mmproj", Self.mmprojGGUF,
-                "--port", String(p),
-                "-c", "8192", "--jinja", "-ngl", "99",
-            ]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            guard let _ = try? proc.run() else { return false }
-            let deadline = Date().addingTimeInterval(30)
-            while Date() < deadline {
-                if !proc.isRunning { return false }
-                if await healthy(port: p) {
-                    process = proc
-                    return true
-                }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-            proc.terminate()
-            return false
-        }
-
         private func healthy(port p: Int) async -> Bool {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(p)/v1/models")!)
             req.timeoutInterval = 2
@@ -290,54 +205,10 @@ enum Grounder {
             else { return nil }
 
             let prompt = "Click the \(target)."
-            if backend == .coreai {
-                return await groundCoreAI(
-                    base: base, target: target, prompt: prompt, imageData: imageData,
-                    pixelWidth: pixelWidth, pixelHeight: pixelHeight,
-                    timeout: timeout
-                )
-            }
-
-            let body: [String: Any] = [
-                "model": modelName,
-                "messages": [["role": "user", "content": [
-                    ["type": "text", "text": prompt],
-                    ["type": "image_url", "image_url": [
-                        "url": "data:image/png;base64,\(imageData.base64EncodedString())",
-                    ]],
-                ]]],
-                "max_tokens": 1200,
-                "temperature": 0,
-            ]
-            guard let payload = try? JSONSerialization.data(withJSONObject: body),
-                  var req = Optional(URLRequest(
-                      url: URL(string: base + "/v1/chat/completions")!))
-            else { return nil }
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = payload
-            req.timeoutInterval = timeout
-
-            let (data, resp): (Data, URLResponse)
-            do {
-                (data, resp) = try await URLSession.shared.data(for: req)
-            } catch { return nil }
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any]
-            else { return nil }
-
-            let content = message["content"] as? String ?? ""
-            let reasoning = message["reasoning_content"] as? String ?? ""
-            guard let norm = parseCoords(content: content, reasoning: reasoning,
-                                         pixelWidth: pixelWidth,
-                                         pixelHeight: pixelHeight)
-            else { return nil }
-            return Hit(
-                x: norm.x / 1000.0 * Double(pixelWidth),
-                y: norm.y / 1000.0 * Double(pixelHeight),
-                confidence: 0.7, label: target
+            return await groundCoreAI(
+                base: base, target: target, prompt: prompt, imageData: imageData,
+                pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+                timeout: timeout
             )
         }
 
@@ -445,8 +316,7 @@ enum Grounder {
             process?.terminate()
             process = nil
             baseURL = nil
-            backend = .llamaCpp
-            modelName = "lfm3cu"
+            modelName = "lfm3_vl_coreai"
             probed = false
         }
     }
@@ -468,22 +338,12 @@ enum Grounder {
     }
 
     /// Cheap configured-check for `status`: true when a grounder endpoint is
-    /// set via env or a local backend (CoreAI bundle+binary or GGUFs +
-    /// llama-server) is present. Does not spawn anything.
+    /// set via env or the local CoreAI bundle + llm-server binary are present.
+    /// Does not spawn anything.
     static func isConfigured() -> Bool {
         if let env = ProcessInfo.processInfo.environment["APPLEDIVE_GROUND_URL"],
            !env.isEmpty { return true }
-        if ProcessInfo.processInfo.environment["APPLEDIVE_GROUND_BACKEND"] == "coreai",
-           Server.coreaiServerBinary() != nil, Server.coreaiBundle() != nil {
-            return true
-        }
-        let dir = NSHomeDirectory() + "/.local/share/appledive/models"
-        return FileManager.default.isExecutableFile(
-                atPath: "/opt/homebrew/bin/llama-server")
-            && FileManager.default.fileExists(
-                atPath: dir + "/LFM3-VL-2B-ComputerUse-Q4_K_M.gguf")
-            && FileManager.default.fileExists(
-                atPath: dir + "/mmproj-LFM3-VL-2B-ComputerUse-F16.gguf")
+        return Server.coreaiServerBinary() != nil && Server.coreaiBundle() != nil
     }
 
     // MARK: - coordinate parsing
