@@ -92,6 +92,43 @@ private func recordSnapshot(_ data: Any?, app: String? = nil) async {
     await Policy.RefIndex.shared.record(snapshotId: sid, app: appName)
 }
 
+/// Last `state` frame per scope, so repeat reads can say "unchanged" instead
+/// of making the driving agent re-derive a situation it already saw.
+private actor StateMemory {
+    static let shared = StateMemory()
+    private var frames: [String: (GrayFrame, Date)] = [:]
+
+    /// Diff `frame` against the stored one for `scope`, store the new frame,
+    /// and return a one-line report. First sight of a scope reports "new".
+    /// `maskTopRows` excludes a top strip (menu-bar clock on display shots).
+    func note(_ frame: GrayFrame, scope: String, maskTopRows: Int = 0) -> String {
+        let now = Date()
+        guard let prev = frames[scope] else {
+            frames[scope] = (frame, now)
+            return "screen: first observation of \(scope)"
+        }
+        frames[scope] = (frame, now)
+        let elapsed = now.timeIntervalSince(prev.1)
+        let d = Change.diff(prev.0, frame, maskTopRows: maskTopRows)
+        if d.changed {
+            var line = String(format: "screen: changed (%.1f%% px, %.0fs ago)", d.fraction * 100, elapsed)
+            if let r = d.dirtyRect {
+                line += String(format: " dirty=%.0f,%.0f %.0fx%.0f", r.origin.x, r.origin.y, r.width, r.height)
+            }
+            return line
+        }
+        return String(format: "screen: UNCHANGED since %.0fs ago — do not repeat the last action blindly", elapsed)
+    }
+}
+
+/// Depth-first collect of ref-bearing nodes from an agent-desktop snapshot tree.
+private func axElements(_ node: [String: Any], into out: inout [[String: Any]]) {
+    if node["ref_id"] is String { out.append(node) }
+    for child in node["children"] as? [[String: Any]] ?? [] {
+        axElements(child, into: &out)
+    }
+}
+
 // MARK: - Argument types
 
 private struct EmptyArgs: Decodable, Sendable {}
@@ -105,6 +142,13 @@ private struct LookArgs: Decodable, Sendable {
 
 private struct SnapshotArgs: Decodable, Sendable {
     var app: String
+}
+
+private struct StateArgs: Decodable, Sendable {
+    var app: String?
+    var screen: Int?
+    var maxLines: Int?
+    var maxElements: Int?
 }
 
 private struct FindArgs: Decodable, Sendable {
@@ -400,6 +444,131 @@ func registerTools(on server: Server) async {
             content.append(.text("note: on-device eyes offline — \(await Eyes.unavailableReason())"))
         }
         return CallTool.Result(content: content)
+    }
+
+    await server.addTool(
+        Tool(
+            name: "state",
+            description: """
+            One-call situation report — the cheap per-turn read for the driving
+            agent. Returns the focused window, on-screen text (Vision OCR with
+            window-relative points), interactive AX elements with refs, and
+            whether the screen changed since the last state call on this
+            scope. Text only, ~1KB; use `look` only when pixels are needed.
+            """,
+            inputSchema: schema([
+                "app": appProp,
+                "screen": prop("integer", "Display index when no app window is involved (0 = primary)."),
+                "maxLines": prop("integer", "Max OCR lines (default 40)"),
+                "maxElements": prop("integer", "Max AX elements (default 30)"),
+            ])
+        ),
+        arguments: StateArgs.self
+    ) { args, _ in
+        // Resolve scope: named app, else whatever window is focused.
+        var app = args.app
+        var windowId: String? = nil
+        var windowTitle: String? = nil
+        if let raw = try? await Desktop.data(["list-windows"], timeout: 10),
+           let wins = raw as? [[String: Any]] {
+            let focused = wins.first { ($0["is_focused"] as? Bool) == true }
+            if app == nil { app = focused?["app_name"] as? String }
+            if let app {
+                let mine = wins.first {
+                    ($0["app_name"] as? String) == app
+                        && ($0["is_focused"] as? Bool) == true
+                } ?? wins.first {
+                    ($0["app_name"] as? String) == app
+                        && ($0["visible"] as? Bool) == true
+                }
+                windowId = mine?["id"] as? String
+                windowTitle = mine?["title"] as? String
+            }
+        }
+
+        let shot: Capture.Shot
+        do {
+            shot = try await Capture.screenshot(
+                app: app, screen: args.screen, maxSide: 1600, windowId: windowId
+            )
+        } catch {
+            return fail("state: capture failed — \(error.localizedDescription)")
+        }
+        defer { try? FileManager.default.removeItem(atPath: shot.path) }
+
+        var lines: [String] = []
+        if let app {
+            lines.append("app: \(app)\(windowTitle.map { " — \"\($0)\"" } ?? "")\(windowId.map { " (\($0))" } ?? "")")
+        } else {
+            lines.append("scope: display \(args.screen ?? 0) (no app window)")
+        }
+
+        // Change-since-last-read on the same frame OCR uses.
+        if let gray = Change.grayFrame(pngAt: shot.path) {
+            let scope = app ?? "display:\(args.screen ?? 0)"
+            // Display captures: mask the top strip (menu-bar clock).
+            let mask = app == nil ? gray.height / 8 : 0
+            lines.append(await StateMemory.shared.note(
+                gray, scope: scope, maskTopRows: mask))
+        }
+
+        // On-screen text, reading order, window-relative points.
+        do {
+            let ocrLines = try OCR.recognize(pngAt: shot.path)
+                .sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+            let maxLines = args.maxLines ?? 40
+            let shown = Array(ocrLines.prefix(maxLines))
+            let unit = shot.windowWidth > 0 ? "pt" : "px"
+            let body = shown.map { l -> String in
+                let (px, py) = Capture.windowRelativePoint(x: l.x + l.w / 2, y: l.y + l.h / 2, in: shot)
+                let text = l.text.replacingOccurrences(of: "\n", with: " ")
+                return "- \"\(text)\" @(\(Int(px)),\(Int(py))\(unit))"
+            }
+            lines.append("text (\(shown.count) of \(ocrLines.count) lines):")
+            lines.append(contentsOf: body)
+            if ocrLines.count > maxLines {
+                lines.append("… \(ocrLines.count - maxLines) more lines — raise maxLines or use `ocr query:`")
+            }
+        } catch {
+            lines.append("text: OCR failed — \(error.localizedDescription)")
+        }
+
+        // Interactive AX elements with usable refs.
+        if let app {
+            do {
+                let snap = try await Desktop.data(
+                    ["snapshot", "-i", "--app", app], timeout: 30
+                )
+                await recordSnapshot(snap, app: app)
+                if let dict = snap as? [String: Any],
+                   let tree = dict["tree"] as? [String: Any] {
+                    var all: [[String: Any]] = []
+                    axElements(tree, into: &all)
+                    let maxEl = args.maxElements ?? 30
+                    let shown = Array(all.prefix(maxEl))
+                    lines.append("elements (AX, \(shown.count) of \(all.count)):")
+                    for e in shown {
+                        let role = e["role"] as? String ?? "?"
+                        let name = e["name"] as? String ?? ""
+                        let value = e["value"] as? String ?? ""
+                        let ref = e["ref_id"] as? String ?? ""
+                        let states = (e["states"] as? [String])?.joined(separator: ",") ?? ""
+                        var desc = "- \(role)"
+                        if !name.isEmpty { desc += " \"\(name)\"" }
+                        if !value.isEmpty, value != name { desc += " =\"\(value)\"" }
+                        if !states.isEmpty { desc += " [\(states)]" }
+                        desc += " \(ref)"
+                        lines.append(desc)
+                    }
+                    if all.count > maxEl {
+                        lines.append("… \(all.count - maxEl) more — call `snapshot` for the full tree")
+                    }
+                }
+            } catch {
+                lines.append("elements: AX snapshot failed — \(error.localizedDescription)")
+            }
+        }
+        return ok(lines.joined(separator: "\n"))
     }
 
     await server.addTool(

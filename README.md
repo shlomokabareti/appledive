@@ -116,6 +116,7 @@ no args, stdio transport.
 |---|---|
 | `status` | agent-desktop permissions + fm model + policy + audit path |
 | `windows` | List windows: ids, titles, bounds, focus |
+| `state` | One-call situation report: focused window, OCR text lines (window-relative points), interactive AX elements with refs, and `screen: changed/UNCHANGED` vs the last call — the cheap per-turn read; use `look` only when pixels are needed |
 | `look` | Screenshot → image + optional on-device answer (`question`). Downscaled to `maxSide` px (default 1600) |
 | `snapshot` | Accessibility tree with `@ref` ids — the cheap path |
 | `find` | Search the AX tree by role/name/text/value |
