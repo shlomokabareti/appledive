@@ -371,8 +371,17 @@ enum Grounder {
                 ?? attrPair(#"<points?[^>]*>"#, in: text) {
                 return norm(r.0, r.1)
             }
-            // bare [x, y] or bbox [x1, y1, x2, y2] -> center
+            // bare [x, y] or bbox [x1, y1, x2, y2] -> center; the model also
+            // emits parens "(x, y)" and prose "point (x,y)".
             if let nums = arrayNumbers(in: text), !nums.isEmpty {
+                if nums.count >= 4 {
+                    return norm((nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2)
+                }
+                if nums.count == 2 {
+                    return norm(nums[0], nums[1])
+                }
+            }
+            if let nums = parenNumbers(in: text), !nums.isEmpty {
                 if nums.count >= 4 {
                     return norm((nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2)
                 }
@@ -421,8 +430,18 @@ enum Grounder {
 
     /// First bracketed number list in the text: [a, b] or [a, b, c, d].
     private static func arrayNumbers(in text: String) -> [Double]? {
+        bracketNumbers(in: text, open: #"\["#, close: #"\]"#)
+    }
+
+    /// Same for parenthesized lists: (a, b) or (a, b, c, d).
+    private static func parenNumbers(in text: String) -> [Double]? {
+        bracketNumbers(in: text, open: #"\("#, close: #"\)"#)
+    }
+
+    private static func bracketNumbers(in text: String, open: String, close: String) -> [Double]? {
+        // `open`/`close` arrive pre-escaped (e.g. #"\["#).
         guard let re = try? NSRegularExpression(
-                pattern: #"\[\s*(\d{1,4})\s*,\s*(\d{1,4})(?:\s*,\s*(\d{1,4})\s*,\s*(\d{1,4}))?\s*\]"#),
+                pattern: #"\#(open)\s*(\d{1,4})\s*,\s*(\d{1,4})(?:\s*,\s*(\d{1,4})\s*,\s*(\d{1,4}))?\s*\#(close)"#),
               let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
         else { return nil }
         var out: [Double] = []

@@ -231,7 +231,7 @@ enum Locate {
             point = Capture.windowRelativePoint(x: g.x, y: g.y, in: shot)
             confidence = g.confidence
             if !g.label.isEmpty { label = g.label }
-        } else if let hit = try await Eyes.ground(target, in: shot.path) {
+        } else if let hit = try? await Eyes.ground(target, in: shot.path) {
             point = Capture.windowRelativePoint(
                 x: Double(hit.x), y: Double(hit.y), in: shot
             )

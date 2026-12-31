@@ -134,7 +134,7 @@ enum Capture {
         }
         return Shot(
             path: path, pixelWidth: size.0, pixelHeight: size.1,
-            windowId: windowId, windowTitle: windowTitle,
+            windowId: resolvedWindowId, windowTitle: windowTitle,
             windowX: wx, windowY: wy, windowWidth: ww, windowHeight: wh
         )
     }
