@@ -98,11 +98,12 @@ Reproduce: `python3 benchmarks/ground.py --app TextEdit --engine lfmcoreai --tar
   images in one message both encoded (~2×1024 tokens) and perceived.
 - **Load**: 10 concurrent mixed image requests all 200 (~13s wall);
   prefix cache shares correctly across identical-image requests.
-- **API laxness (upstream nits, not port bugs)**: `messages: []` → 200
-  with degenerate prompt; malformed content parts silently skipped;
-  `n>1` returns 1 choice; thinking trace can consume the whole
-  `max_tokens` budget leaving `content` empty (`reasoning_content`
-  carries the trace — give it headroom).
+- **API strictness** (fixed in `466d93e` on `lfm3-vl-port`, patch 0007):
+  the battery found `messages: []`, malformed content parts and `n>1`
+  were silently accepted — all now clean 400s. Remaining nit: the
+  thinking trace can consume the whole `max_tokens` budget leaving
+  `content` empty (`reasoning_content` carries the trace — give it
+  headroom, or `reasoning_effort:"none"` to skip thinking entirely).
 
 ### Port architecture (all in `lfm3-vl-port` branch)
 
