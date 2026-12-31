@@ -1104,14 +1104,14 @@ func registerTools(on server: Server) async {
         if let url = args.url {
             return try await audited("open", app: nil, agent: agent, detail: "url \(url)") {
                 try Policy.requireAct("open", agent: agent)
-                _ = try await Desktop.run(["/usr/bin/open", "-g", url], timeout: 15)
+                _ = try await Desktop.system(["/usr/bin/open", "-g", url], timeout: 15)
                 return ok("opened \(url) in background")
             }
         }
         if let path = args.path {
             return try await audited("open", app: nil, agent: agent, detail: "path \(path)") {
                 try Policy.requireAct("open", agent: agent)
-                _ = try await Desktop.run(["/usr/bin/open", "-g", path], timeout: 15)
+                _ = try await Desktop.system(["/usr/bin/open", "-g", path], timeout: 15)
                 return ok("opened \(path) in background")
             }
         }

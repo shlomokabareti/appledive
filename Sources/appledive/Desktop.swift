@@ -73,14 +73,92 @@ enum Desktop {
         if !args.contains("--session") {
             args += ["--session", session]
         }
+        return try await spawn(executable: path, arguments: args, timeout: timeout, allowFailure: allowFailure)
+    }
 
+    /// Run an arbitrary system binary (e.g. `/usr/bin/open`) — no agent-desktop
+    /// binary and no `--session` args. The first element is the executable.
+    @discardableResult
+    static func system(
+        _ arguments: [String],
+        timeout: TimeInterval = 15
+    ) async throws -> ExecResult {
+        guard let exe = arguments.first, !exe.isEmpty else {
+            throw DesktopError.spawnFailed("empty command")
+        }
+        return try await spawn(
+            executable: exe, arguments: Array(arguments.dropFirst()),
+            timeout: timeout, allowFailure: false
+        )
+    }
+
+    private static func spawn(
+        executable path: String,
+        arguments args: [String],
+        timeout: TimeInterval,
+        allowFailure: Bool
+    ) async throws -> ExecResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
+
+        // Accumulate output via readabilityHandler and learn about exit via
+        // terminationHandler — never block on pipe EOF or waitUntilExit. A
+        // descendant inheriting the pipes, or a termination that races the
+        // poll loop, must not be able to hang a tool call forever.
+        final class Sink: @unchecked Sendable {
+            private var _out = Data()
+            private var _err = Data()
+            private let lock = NSLock()
+            func add(_ data: Data, error: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                if error { _err.append(data) } else { _out.append(data) }
+            }
+            var stdout: String {
+                lock.lock()
+                defer { lock.unlock() }
+                return String(data: _out, encoding: .utf8) ?? ""
+            }
+            var stderr: String {
+                lock.lock()
+                defer { lock.unlock() }
+                return String(data: _err, encoding: .utf8) ?? ""
+            }
+        }
+        let sink = Sink()
+
         let outPipe = Pipe()
         let errPipe = Pipe()
+        for (pipe, isErr) in [(outPipe, false), (errPipe, true)] {
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    sink.add(chunk, error: isErr)
+                }
+            }
+        }
         process.standardOutput = outPipe
         process.standardError = errPipe
+
+        final class ExitFlag: @unchecked Sendable {
+            private var _exited = false
+            private let lock = NSLock()
+            func signal() {
+                lock.lock()
+                _exited = true
+                lock.unlock()
+            }
+            var hasExited: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return _exited
+            }
+        }
+        let exited = ExitFlag()
+        process.terminationHandler = { _ in exited.signal() }
 
         do {
             try process.run()
@@ -88,29 +166,30 @@ enum Desktop {
             throw DesktopError.spawnFailed(error.localizedDescription)
         }
 
-        // Drain pipes concurrently so a chatty child can't deadlock on a full buffer.
-        async let stdoutTask = Task.detached(priority: .userInitiated) {
-            String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        }.value
-        async let stderrTask = Task.detached(priority: .userInitiated) {
-            String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        }.value
-
         let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning {
+        while !exited.hasExited {
             if Date() > deadline {
                 process.terminate()
-                _ = await stdoutTask
-                _ = await stderrTask
+                // Brief grace, then SIGKILL. The pipes may stay open if a
+                // descendant inherited them, so don't wait for EOF here.
+                let killDeadline = Date().addingTimeInterval(2)
+                while process.isRunning, Date() < killDeadline {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
                 throw DesktopError.timedOut(args.joined(separator: " "))
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        process.waitUntilExit()
+
+        // Let readabilityHandlers flush data already in the pipe buffers.
+        try await Task.sleep(nanoseconds: 100_000_000)
 
         let result = ExecResult(
-            stdout: await stdoutTask,
-            stderr: await stderrTask,
+            stdout: sink.stdout,
+            stderr: sink.stderr,
             status: process.terminationStatus
         )
         if result.status != 0 && !allowFailure {
