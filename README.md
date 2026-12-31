@@ -122,6 +122,11 @@ no args, stdio transport.
 | `locate` | Find element by description — cascade: AX fuzzy-match (returns `ref`) → Vision OCR text match → optional VLM (`model=true`). Does not click |
 | `ocr` | All visible text via on-device Vision OCR, with pixel bounding boxes — deterministic, ~ms, no model |
 | `decide` | Ask the on-device model a question about the screen — private, free |
+| `inspect` | Read one element property/state by `ref` (text/value/title/bounds/role/states, or visible/enabled/checked/focused/expanded/selected) — cheaper than a fresh snapshot |
+| `displays` | Connected displays with bounds and scale factor — for multi-monitor coordinate mapping |
+| `apps` | Running GUI applications (pid, name, active) |
+| `surfaces` | An app's live AX surfaces — window, menu, sheet, popover, alert |
+| `notifications` | Notification Center: `action=list` (default) or dismiss/dismiss_all/press with identity checks |
 
 **Actuation**
 
@@ -131,12 +136,19 @@ no args, stdio transport.
 | `type` | Text into a `ref`; `submit=true` presses Return |
 | `press` | Key combos; destructive combos need `force=true` |
 | `scroll` | Scroll an element by ref |
+| `scroll_to` | Scroll an element into the visible area |
 | `set_value` | Set element value directly via AX — instant, no keystrokes |
 | `select` | Select an option in a list/dropdown |
-| `toggle` | Checkbox/switch: `state` = on/off/omit |
+| `toggle` | Checkbox/switch: `state` = on/off (idempotent check/uncheck) or omit to toggle |
+| `set_expanded` | Expand/collapse a disclosure or tree item — idempotent |
+| `focus` | Set keyboard focus on an element by `ref` |
 | `right_click` | Context menu, semantic (headless) |
 | `wait` | Sleep, or wait for text/element/window/surface/event/notification — no polling loops |
 | `drag` | Ref→ref drag; requires `APPLEDIVE_HEADED=1` (physical cursor) |
+| `window` | Minimize/maximize/move/resize/focus/restore — `focus`/`restore` need `APPLEDIVE_HEADED=1` |
+| `clipboard` | Get/set/clear the system clipboard (set/clear are audited mutations) |
+| `quit` | Graceful app quit; `force=true` terminates (destructive) |
+| `system_surface` | Open a shell surface (macOS: `notification-center`) |
 | `open` | Launch app (no activate), URL (`open -g`), or file path |
 | `policy` | Show effective consent policy, per-app mode |
 

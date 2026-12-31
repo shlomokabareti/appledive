@@ -169,6 +169,66 @@ private struct PolicyArgs: Decodable, Sendable {
     var app: String?
 }
 
+private struct InspectArgs: Decodable, Sendable {
+    var ref: String
+    var property: String?
+}
+
+private struct AppsArgs: Decodable, Sendable {
+    var app: String?
+}
+
+private struct SurfacesArgs: Decodable, Sendable {
+    var app: String?
+    var windowId: String?
+}
+
+private struct NotificationsArgs: Decodable, Sendable {
+    var action: String?
+    var index: Int?
+    var name: String?
+    var app: String?
+    var text: String?
+    var limit: Int?
+    var expectedApp: String?
+    var expectedTitle: String?
+}
+
+private struct SetExpandedArgs: Decodable, Sendable {
+    var ref: String
+    var expanded: Bool
+}
+
+private struct WindowArgs: Decodable, Sendable {
+    var action: String
+    var app: String?
+    var windowId: String?
+    var title: String?
+    var x: Double?
+    var y: Double?
+    var width: Double?
+    var height: Double?
+}
+
+private struct ClipboardArgs: Decodable, Sendable {
+    var action: String
+    var text: String?
+    var format: String?
+    var image: String?
+    var fileUrl: [String]?
+    var out: String?
+}
+
+private struct QuitArgs: Decodable, Sendable {
+    var app: String
+    var windowId: String?
+    var force: Bool?
+}
+
+private struct SystemSurfaceArgs: Decodable, Sendable {
+    var surface: String
+}
+
 // MARK: - Schema helpers
 
 private func prop(_ type: String, _ description: String? = nil) -> Value {
@@ -633,7 +693,7 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "toggle",
-            description: "Toggle a checkbox or switch by ref. `state`: \"on\" → check, \"off\" → uncheck, omit → toggle.",
+            description: "Set a checkbox or switch by ref. `state`: \"on\" → check, \"off\" → uncheck (both idempotent — safe to retry), omit → toggle.",
             inputSchema: schema([
                 "ref": refProp,
                 "state": prop("string", "on | off | omit for toggle"),
@@ -818,6 +878,394 @@ func registerTools(on server: Server) async {
         let scope = args.app.map { "the \($0) window" } ?? "the screen"
         let answer = try await Eyes.ask("\(args.question) (looking at \(scope))", imagePath: shot.path)
         return ok(answer)
+    }
+
+    // MARK: extended read primitives
+
+    await server.addTool(
+        Tool(
+            name: "inspect",
+            description: """
+            Read an element's live property or state by ref — cheaper than a fresh
+            snapshot when you need one field. Value properties: text, value,
+            title, bounds, role, states. State checks: visible, enabled, checked,
+            focused, expanded, selected.
+            """,
+            inputSchema: schema([
+                "ref": refProp,
+                "property": prop("string", "text (default) | value | title | bounds | role | states | visible | enabled | checked | focused | expanded | selected"),
+            ], required: ["ref"])
+        ),
+        arguments: InspectArgs.self
+    ) { args, _ in
+        let property = args.property ?? "text"
+        let stateProps: Set<String> = ["visible", "enabled", "checked", "focused", "expanded", "selected"]
+        let valueProps: Set<String> = ["text", "value", "title", "bounds", "role", "states"]
+        guard stateProps.contains(property) || valueProps.contains(property) else {
+            return fail("unknown property \(property) — values: text, value, title, bounds, role, states; states: visible, enabled, checked, focused, expanded, selected")
+        }
+        let cmd = stateProps.contains(property)
+            ? ["is", args.ref, "--property", property]
+            : ["get", args.ref, "--property", property]
+        let data = try await Desktop.data(cmd, timeout: 15)
+        return ok(data.map(jsonText) ?? "null")
+    }
+
+    await server.addTool(
+        Tool(
+            name: "displays",
+            description: "List connected displays with bounds (points) and scale factor — needed to map screenshot pixels to desktop coordinates on multi-monitor setups.",
+            inputSchema: emptySchema()
+        ),
+        arguments: EmptyArgs.self
+    ) { _, _ in
+        let data = try await Desktop.data(["list-displays"], timeout: 10)
+        return ok(data.map(jsonText) ?? "[]")
+    }
+
+    await server.addTool(
+        Tool(
+            name: "apps",
+            description: "List running GUI applications (pid, name, active state). Pass `app` to check whether one is running.",
+            inputSchema: schema(["app": appProp])
+        ),
+        arguments: AppsArgs.self
+    ) { args, _ in
+        var cmd = ["list-apps"]
+        if let app = args.app { cmd += ["--app", app] }
+        let data = try await Desktop.data(cmd, timeout: 15)
+        return ok(data.map(jsonText) ?? "[]")
+    }
+
+    await server.addTool(
+        Tool(
+            name: "surfaces",
+            description: "List an app's live accessibility surfaces — window, menu, sheet, popover, alert. Scope with `app` or `windowId`.",
+            inputSchema: schema([
+                "app": appProp,
+                "windowId": prop("string", "Window id from windows/list-windows"),
+            ])
+        ),
+        arguments: SurfacesArgs.self
+    ) { args, _ in
+        var cmd = ["list-surfaces"]
+        if let app = args.app { cmd += ["--app", app] }
+        if let wid = args.windowId { cmd += ["--window-id", wid] }
+        let data = try await Desktop.data(cmd, timeout: 15)
+        return ok(data.map(jsonText) ?? "[]")
+    }
+
+    await server.addTool(
+        Tool(
+            name: "notifications",
+            description: """
+            Notification Center. action=list (default, read-only): list notifications,
+            filter by `app`/`text`, `limit` caps results. action=dismiss: dismiss
+            notification `index` (1-based, from list). action=dismiss_all: clear
+            all (optionally one app's). action=press: click action button `name`
+            on notification `index`. `expectedApp`/`expectedTitle` verify the
+            notification's identity before acting — use them to avoid hitting
+            the wrong notification when the list shifts.
+            """,
+            inputSchema: schema([
+                "action": prop("string", "list (default) | dismiss | dismiss_all | press"),
+                "index": prop("integer", "1-based notification index (dismiss/press)"),
+                "name": prop("string", "Action button name to click (press), e.g. Reply, Open"),
+                "app": prop("string", "Filter/scope to this app's notifications"),
+                "text": prop("string", "List filter: substring match on notification text"),
+                "limit": prop("integer", "Max notifications to return (list)"),
+                "expectedApp": prop("string", "Abort unless notification at index is from this app"),
+                "expectedTitle": prop("string", "Abort unless notification at index has this title"),
+            ])
+        ),
+        arguments: NotificationsArgs.self
+    ) { args, ctx in
+        let action = args.action ?? "list"
+        let agent = ctx.clientInfo?.name
+        switch action {
+        case "list":
+            var cmd = ["list-notifications"]
+            if let app = args.app { cmd += ["--app", app] }
+            if let text = args.text { cmd += ["--text", text] }
+            if let limit = args.limit { cmd += ["--limit", String(limit)] }
+            let data = try await Desktop.data(cmd, timeout: 15)
+            return ok(data.map(jsonText) ?? "[]")
+
+        case "dismiss", "dismiss_all", "press":
+            return try await audited("notifications.\(action)", app: args.app, agent: agent,
+                                     detail: "index=\(args.index ?? 0) name=\(args.name ?? "-")") {
+                try Policy.requireAct("notifications", app: args.app, agent: agent)
+                var cmd: [String]
+                switch action {
+                case "dismiss":
+                    guard let index = args.index else { return fail("dismiss needs index") }
+                    cmd = ["dismiss-notification", String(index)]
+                    if let app = args.app { cmd += ["--app", app] }
+                case "dismiss_all":
+                    cmd = ["dismiss-all-notifications"]
+                    if let app = args.app { cmd += ["--app", app] }
+                default:
+                    guard let index = args.index, let name = args.name else {
+                        return fail("press needs index and name (action button)")
+                    }
+                    cmd = ["notification-action", String(index), name]
+                }
+                // agent-desktop refuses dismiss/press without an expected-identity
+                // field — fall back to `app` so callers don't have to repeat it.
+                // dismiss-all takes only --app.
+                if action != "dismiss_all" {
+                    let expectedApp = args.expectedApp ?? args.app
+                    if let expected = expectedApp { cmd += ["--expected-app", expected] }
+                    if let expected = args.expectedTitle { cmd += ["--expected-title", expected] }
+                    if args.expectedApp == nil && args.expectedTitle == nil && args.app == nil {
+                        return fail("\(action) needs expectedApp or expectedTitle — agent-desktop requires an identity check so a shifted list can't hit the wrong notification")
+                    }
+                }
+                let data = try await Desktop.data(cmd, timeout: 15)
+                return ok("notification \(action) done\n\(data.map(jsonText) ?? "{}")")
+            }
+
+        default:
+            return fail("unknown action \(action) — list | dismiss | dismiss_all | press")
+        }
+    }
+
+    // MARK: extended actuation primitives
+
+    await server.addTool(
+        Tool(
+            name: "set_expanded",
+            description: "Expand or collapse a disclosure triangle / tree item by ref. Idempotent — safe to retry.",
+            inputSchema: schema([
+                "ref": refProp,
+                "expanded": prop("boolean", "true = expand, false = collapse"),
+            ], required: ["ref", "expanded"])
+        ),
+        arguments: SetExpandedArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        let app = await Policy.app(forRef: args.ref)
+        let verb = args.expanded ? "expand" : "collapse"
+        return try await audited(verb, app: app, agent: agent, detail: args.ref) {
+            try Policy.requireAct(verb, app: app, agent: agent)
+            _ = try await Desktop.json([verb, args.ref], timeout: 15)
+            return ok("\(verb)ed \(args.ref)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "scroll_to",
+            description: "Scroll an element into the visible area by ref — use before clicking something `find` located but that may be off-screen.",
+            inputSchema: schema(["ref": refProp], required: ["ref"])
+        ),
+        arguments: RefArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("scroll_to", app: app, agent: agent, detail: args.ref) {
+            try Policy.requireAct("scroll_to", app: app, agent: agent)
+            _ = try await Desktop.json(["scroll-to", args.ref], timeout: 15)
+            return ok("scrolled \(args.ref) into view")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "focus",
+            description: "Set keyboard focus on an element by ref — prepares it for type/press without a click. May raise the window.",
+            inputSchema: schema(["ref": refProp], required: ["ref"])
+        ),
+        arguments: RefArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        let app = await Policy.app(forRef: args.ref)
+        return try await audited("focus", app: app, agent: agent, detail: args.ref) {
+            try Policy.requireAct("focus", app: app, agent: agent)
+            _ = try await Desktop.json(["focus", args.ref], timeout: 15)
+            return ok("focused \(args.ref)")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "window",
+            description: """
+            Window management. action:
+            - focus: bring window to front (needs app, windowId, or title)
+            - minimize | maximize | restore: window state (needs app or windowId)
+            - move: reposition (x, y in points — needs app or windowId)
+            - resize: new size (width, height in points — needs app or windowId)
+            focus and restore require APPLEDIVE_HEADED=1 (they can raise windows /
+            take key focus). For a zoomed window, maximize toggles it back headless.
+            """,
+            inputSchema: schema([
+                "action": prop("string", "focus | minimize | maximize | restore | move | resize"),
+                "app": appProp,
+                "windowId": prop("string", "Window id from windows"),
+                "title": prop("string", "Window title, partial match (focus only)"),
+                "x": prop("number", "New X position in points (move)"),
+                "y": prop("number", "New Y position in points (move)"),
+                "width": prop("number", "New width in points (resize)"),
+                "height": prop("number", "New height in points (resize)"),
+            ], required: ["action"])
+        ),
+        arguments: WindowArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        let action = args.action
+        let policyApp = args.app
+        // agent-desktop denies focus-stealing ops headless: focus-window always,
+        // restore when the window is minimized (it raises the window).
+        let headedOnly: Set<String> = ["focus", "restore"]
+        if headedOnly.contains(action) {
+            try Policy.requireHeaded("window \(action)")
+        }
+        return try await audited("window.\(action)", app: policyApp, agent: agent,
+                                 detail: "app=\(args.app ?? "-") wid=\(args.windowId ?? "-")") {
+            try Policy.requireAct("window", app: policyApp, agent: agent)
+            var cmd: [String]
+            switch action {
+            case "focus":
+                cmd = ["focus-window"]
+                if let wid = args.windowId { cmd += ["--window-id", wid] }
+                if let app = args.app { cmd += ["--app", app] }
+                if let title = args.title { cmd += ["--title", title] }
+                guard args.windowId != nil || args.app != nil || args.title != nil else {
+                    return fail("window focus needs app, windowId, or title")
+                }
+            case "minimize", "maximize", "restore":
+                guard args.app != nil || args.windowId != nil else {
+                    return fail("window \(action) needs app or windowId")
+                }
+                cmd = [action]
+                if let app = args.app { cmd += ["--app", app] }
+                if let wid = args.windowId { cmd += ["--window-id", wid] }
+            case "move":
+                guard args.app != nil || args.windowId != nil else {
+                    return fail("window move needs app or windowId")
+                }
+                guard let x = args.x, let y = args.y else {
+                    return fail("window move needs x and y")
+                }
+                cmd = ["move-window", "--x=\(Int(x))", "--y=\(Int(y))"]
+                if let app = args.app { cmd += ["--app", app] }
+                if let wid = args.windowId { cmd += ["--window-id", wid] }
+            case "resize":
+                guard args.app != nil || args.windowId != nil else {
+                    return fail("window resize needs app or windowId")
+                }
+                guard let w = args.width, let h = args.height else {
+                    return fail("window resize needs width and height")
+                }
+                cmd = ["resize-window", "--width=\(Int(w))", "--height=\(Int(h))"]
+                if let app = args.app { cmd += ["--app", app] }
+                if let wid = args.windowId { cmd += ["--window-id", wid] }
+            default:
+                return fail("unknown window action \(action) — focus | minimize | maximize | restore | move | resize")
+            }
+            if headedOnly.contains(action) { cmd.append("--headed") }
+            let data = try await Desktop.data(cmd, timeout: 20)
+            return ok("window \(action) done\n\(data.map(jsonText) ?? "{}")")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "clipboard",
+            description: """
+            System clipboard. action=get (read-only): read text (default), auto,
+            image, or file-urls; `out` chooses where image content is written.
+            action=set: write `text`, `image` (PNG path), or `fileUrl` paths —
+            overwrites the user's clipboard. action=clear: empty the clipboard.
+            """,
+            inputSchema: schema([
+                "action": prop("string", "get | set | clear"),
+                "text": prop("string", "Text to write (set)"),
+                "format": prop("string", "get format: text (default) | auto | image | file-urls"),
+                "image": prop("string", "Path to PNG to write (set)"),
+                "fileUrl": prop("array", "File paths to write as file references (set)"),
+                "out": prop("string", "Where to write image content on get (default: private temp file)"),
+            ], required: ["action"])
+        ),
+        arguments: ClipboardArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        switch args.action {
+        case "get":
+            var cmd = ["clipboard-get"]
+            if let format = args.format { cmd += ["--format", format] }
+            if let out = args.out { cmd += ["--out", out] }
+            let data = try await Desktop.data(cmd, timeout: 15)
+            return ok(data.map(jsonText) ?? "null")
+
+        case "set", "clear":
+            let setDetail = args.text.map { "set \(String($0.prefix(80)))" }
+                ?? args.image.map { "set image \($0)" }
+                ?? args.fileUrl.map { "set \($0.count) file url(s)" }
+                ?? "set (empty)"
+            return try await audited("clipboard.\(args.action)", app: nil, agent: agent,
+                                     detail: args.action == "set" ? setDetail : "clear") {
+                try Policy.requireAct("clipboard", agent: agent)
+                if args.action == "clear" {
+                    _ = try await Desktop.json(["clipboard-clear"], timeout: 10)
+                    return ok("clipboard cleared")
+                }
+                var cmd = ["clipboard-set"]
+                if let image = args.image { cmd += ["--image", image] }
+                if let urls = args.fileUrl {
+                    for url in urls { cmd += ["--file-url", url] }
+                }
+                if let text = args.text { cmd.append(text) }
+                _ = try await Desktop.json(cmd, timeout: 15)
+                return ok("clipboard set")
+            }
+
+        default:
+            return fail("unknown clipboard action \(args.action) — get | set | clear")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "quit",
+            description: "Quit an application gracefully (saves state). `force=true` terminates the process instead — can lose unsaved work.",
+            inputSchema: schema([
+                "app": appProp,
+                "windowId": prop("string", "Window id — closes the app instance owning that window when several run"),
+                "force": prop("boolean", "Terminate instead of graceful quit (destructive)"),
+            ], required: ["app"])
+        ),
+        arguments: QuitArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        return try await audited("quit", app: args.app, agent: agent,
+                                 detail: args.app + (args.force == true ? " (force)" : "")) {
+            try Policy.requireAct("quit", app: args.app, agent: agent)
+            var cmd = ["close-app", args.app]
+            if let wid = args.windowId { cmd += ["--window-id", wid] }
+            if args.force == true { cmd.append("--force") }
+            let data = try await Desktop.data(cmd, timeout: 30)
+            return ok("quit \(args.app)\n\(data.map(jsonText) ?? "{}")")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "system_surface",
+            description: "Open a shell surface and return the window it presents. On macOS only `notification-center` opens (Notification Center UI).",
+            inputSchema: schema([
+                "surface": prop("string", "notification-center (macOS)"),
+            ], required: ["surface"])
+        ),
+        arguments: SystemSurfaceArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        return try await audited("system_surface", app: nil, agent: agent, detail: args.surface) {
+            try Policy.requireAct("system_surface", agent: agent)
+            let data = try await Desktop.data(["open-system-surface", "--surface", args.surface], timeout: 20)
+            return ok("opened \(args.surface)\n\(data.map(jsonText) ?? "{}")")
+        }
     }
 
     await server.addTool(
