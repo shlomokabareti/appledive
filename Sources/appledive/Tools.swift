@@ -19,7 +19,20 @@ private func jsonText(_ value: Any) -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+/// Mutating tools whose effect should be verified by a before/after pixel
+/// diff of the target window. App-scoped only — display-wide diffs are too
+/// noisy (menu-bar clock, other apps' windows).
+private let screenVerifiedTools: Set<String> = [
+    "click", "type", "press", "scroll", "set_value", "select", "toggle",
+    "right_click", "set_expanded", "scroll_to", "focus", "drag",
+    "window.minimize", "window.maximize", "window.move", "window.resize",
+    "window.focus", "window.restore", "quit",
+]
+
 /// Run a mutating tool body and append an audit record either way.
+/// Also verifies screen-changing tools (pixel diff of the target window,
+/// unless APPLEDIVE_VERIFY=0) and records every call in the action journal,
+/// which flags identical-action streaks back to the client.
 private func audited(
     _ tool: String,
     app: String?,
@@ -27,23 +40,56 @@ private func audited(
     detail: String,
     _ body: () async throws -> CallTool.Result
 ) async throws -> CallTool.Result {
+    let verifyEnabled = ProcessInfo.processInfo.environment["APPLEDIVE_VERIFY"] != "0"
+    let signature = "\(tool)|\(app ?? "-")|\(detail)"
+    var before: Fingerprint? = nil
+    if verifyEnabled, screenVerifiedTools.contains(tool), let app {
+        before = await Change.fingerprint(app: app)
+        if ProcessInfo.processInfo.environment["APPLEDIVE_DEBUG"] == "1" {
+            FileHandle.standardError.write(Data("[verify] \(tool) app=\(app) before=\(before == nil ? "nil" : "ok")\n".utf8))
+        }
+    }
+    let started = Date()
     do {
-        let result = try await body()
+        var result = try await body()
         Policy.audit(tool: tool, app: app, agent: agent, detail: detail, outcome: "ok")
+
+        var notes: [String] = []
+        var changed: Bool? = nil
+        if let before {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            let report = await Change.report(before: before, app: app, elapsed: Date().timeIntervalSince(started))
+            notes.append(report.0)
+            changed = report.1
+        }
+        let streak = await Journal.shared.note(
+            tool: tool, app: app, signature: signature, outcome: "ok", changed: changed
+        )
+        if streak >= 3 {
+            notes.append("repeat: identical action ×\(streak) within 20s — if nothing is changing, verify state (inspect/wait/snapshot) before retrying")
+        }
+        if !notes.isEmpty {
+            result = CallTool.Result(
+                content: result.content + notes.map { .text($0) },
+                isError: result.isError
+            )
+        }
         return result
     } catch {
         Policy.audit(tool: tool, app: app, agent: agent, detail: detail, outcome: "error: \(error.localizedDescription)")
+        _ = await Journal.shared.note(tool: tool, app: app, signature: signature, outcome: "error", changed: nil)
         throw error
     }
 }
 
 /// Record a snapshot's app against its id so ref-scoped actions can be
-/// checked against per-app policy later.
-private func recordSnapshot(_ data: Any?) async {
-    guard let dict = data as? [String: Any],
-          let sid = dict["snapshot_id"] as? String,
-          let app = dict["app"] as? String else { return }
-    await Policy.RefIndex.shared.record(snapshotId: sid, app: app)
+/// checked against per-app policy later. `app` overrides the payload's own
+/// `app` field — `find` responses carry snapshot_id but not the app name.
+private func recordSnapshot(_ data: Any?, app: String? = nil) async {
+    guard let dict = data as? [String: Any] else { return }
+    guard let sid = dict["snapshot_id"] as? String,
+          let appName = app ?? dict["app"] as? String else { return }
+    await Policy.RefIndex.shared.record(snapshotId: sid, app: appName)
 }
 
 // MARK: - Argument types
@@ -144,6 +190,9 @@ private struct WaitArgs: Decodable, Sendable {
     var predicate: String?
     var value: String?
     var windowId: String?
+    var screen: Bool?
+    var display: Int?
+    var screenTimeout: Int?
 }
 
 private struct DragArgs: Decodable, Sendable {
@@ -391,7 +440,7 @@ func registerTools(on server: Server) async {
         if let desc = args.description { cmd += ["--description", desc] }
         if args.exact == true { cmd.append("--exact") }
         let data = try await Desktop.data(cmd, timeout: 30)
-        await recordSnapshot(data)
+        await recordSnapshot(data, app: args.app)
         return ok(data.map(jsonText) ?? "[]")
     }
 
@@ -414,11 +463,14 @@ func registerTools(on server: Server) async {
         ),
         arguments: LocateArgs.self
     ) { args, _ in
-        guard let hit = try await Locate.find(
+        let (hit, hints) = try await Locate.find(
             app: args.app, target: args.target,
             maxSide: args.maxSide ?? 1600, useModel: args.model == true
-        ) else {
-            return fail("could not locate \"\(args.target)\" in \(args.app) via AX tree or OCR")
+        )
+        guard let hit else {
+            var msg = "could not locate \"\(args.target)\" in \(args.app) via AX tree or OCR"
+            if !hints.isEmpty { msg += "\nnear misses:\n- " + hints.joined(separator: "\n- ") }
+            return fail(msg)
         }
         defer { if let p = hit.shotPath { try? FileManager.default.removeItem(atPath: p) } }
         var lines = [
@@ -523,11 +575,14 @@ func registerTools(on server: Server) async {
             var hitConf = 0.0
             var shotPath = ""
             if let target = args.target {
-                guard let hit = try await Locate.find(
+                let (hit, hints) = try await Locate.find(
                     app: app, target: target,
                     maxSide: args.maxSide ?? 1600, useModel: args.model == true
-                ) else {
-                    return fail("could not locate \"\(target)\" in \(app) via AX tree or OCR")
+                )
+                guard let hit else {
+                    var msg = "could not locate \"\(target)\" in \(app) via AX tree or OCR"
+                    if !hints.isEmpty { msg += "\nnear misses:\n- " + hints.joined(separator: "\n- ") }
+                    return fail(msg)
                 }
                 shotPath = hit.shotPath ?? ""
                 // AX hit → semantic ref click is strictly better than pixels.
@@ -744,6 +799,9 @@ func registerTools(on server: Server) async {
             - `window`: a window title appears
             - `surface`: a popover/sheet/alert/menu surface opens
             - `event`: lifecycle signal (window-opened, app-launched, focus-changed, ...)
+            - `screen`: visible pixel change — `app` scopes to its window,
+              `display` to a whole screen, neither = primary display.
+              `screenTimeout` sets the budget in ms (default 5000, max 30000).
             """,
             inputSchema: schema([
                 "ms": prop("integer", "Sleep milliseconds"),
@@ -759,10 +817,32 @@ func registerTools(on server: Server) async {
                 "predicate": prop("string", "exists | enabled | visible | actionable | value (with element)"),
                 "value": prop("string", "Expected value for predicate=value"),
                 "windowId": prop("string", "Scope the wait to a window id"),
+                "screen": prop("boolean", "Wait until pixels visibly change (app window, display, or primary screen)"),
+                "display": prop("integer", "Display index for screen waits (0 = primary)"),
+                "screenTimeout": prop("integer", "Screen-wait budget in ms (default 5000, max 30000)"),
             ])
         ),
         arguments: WaitArgs.self
     ) { args, _ in
+        // Native pixel-diff wait — no agent-desktop equivalent.
+        if args.screen == true {
+            let timeoutMs = min(max(args.screenTimeout ?? 5000, 100), 30000)
+            guard let diff = await Change.waitForChange(
+                app: args.app, windowId: args.windowId, display: args.display,
+                timeout: TimeInterval(timeoutMs) / 1000
+            ) else {
+                return fail("screen wait: nothing capturable in scope (app=\(args.app ?? "-") display=\(args.display ?? 0))")
+            }
+            if diff.changed {
+                var line = String(format: "screen changed (%.1f%% px)", diff.fraction * 100)
+                if let r = diff.dirtyRect {
+                    line += String(format: " dirty=%.0f,%.0f %.0fx%.0f", r.origin.x, r.origin.y, r.width, r.height)
+                }
+                return ok(line)
+            }
+            return fail("screen unchanged after \(timeoutMs)ms")
+        }
+
         var cmd = ["wait"]
         var modeCount = 0
         if let ms = args.ms {

@@ -79,28 +79,46 @@ enum Capture {
     /// Capture a screenshot.
     ///
     /// - `app`: scope to that app's key window (window-relative grounding possible).
+    /// - `windowId`: pin to a specific window id (takes precedence over `app` lookup).
     /// - `screen`: capture a whole display by index (absolute coordinates).
     /// - neither: the primary display.
     /// - `maxSide`: downscale longest edge to this many pixels (0 = full res).
-    static func screenshot(app: String?, screen: Int?, maxSide: Int = 1600) async throws -> Shot {
+    static func screenshot(app: String?, screen: Int?, maxSide: Int = 1600, windowId: String? = nil) async throws -> Shot {
         let path = NSTemporaryDirectory() + "appledive-\(UUID().uuidString).png"
         var args = ["screenshot"]
-        var windowId: String?
+        var resolvedWindowId = windowId
         var windowTitle: String?
         var wx = 0.0, wy = 0.0, ww = 0.0, wh = 0.0
 
-        if let app {
-            args += ["--app", app]
+        if windowId == nil, let app {
             if let data = try await Desktop.data(["list-windows", "--app", app]) as? [[String: Any]],
-               let win = pickWindow(data, app: app),
+               let win = pickWindow(data, app: app) {
+                resolvedWindowId = win["id"] as? String
+                windowTitle = win["title"] as? String
+                if let bounds = win["bounds"] as? [String: Any] {
+                    wx = bounds["x"] as? Double ?? 0
+                    wy = bounds["y"] as? Double ?? 0
+                    ww = bounds["width"] as? Double ?? 0
+                    wh = bounds["height"] as? Double ?? 0
+                }
+            }
+        } else if windowId != nil, let app {
+            // Resolve title/bounds for the pinned window when the app is known.
+            if let data = try await Desktop.data(["list-windows", "--app", app]) as? [[String: Any]],
+               let win = data.first(where: { $0["id"] as? String == windowId }),
                let bounds = win["bounds"] as? [String: Any] {
-                windowId = win["id"] as? String
                 windowTitle = win["title"] as? String
                 wx = bounds["x"] as? Double ?? 0
                 wy = bounds["y"] as? Double ?? 0
                 ww = bounds["width"] as? Double ?? 0
                 wh = bounds["height"] as? Double ?? 0
             }
+        }
+
+        if let wid = resolvedWindowId {
+            args += ["--window-id", wid]
+        } else if app != nil {
+            args += ["--app", app!]
         } else if let screen {
             args += ["--screen", String(screen)]
         }

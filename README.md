@@ -143,7 +143,7 @@ no args, stdio transport.
 | `set_expanded` | Expand/collapse a disclosure or tree item — idempotent |
 | `focus` | Set keyboard focus on an element by `ref` |
 | `right_click` | Context menu, semantic (headless) |
-| `wait` | Sleep, or wait for text/element/window/surface/event/notification — no polling loops |
+| `wait` | Sleep, or wait for text/element/window/surface/event/notification — `screen=true` waits for a visible pixel change (native diff, `screenTimeout` ms) |
 | `drag` | Ref→ref drag; requires `APPLEDIVE_HEADED=1` (physical cursor) |
 | `window` | Minimize/maximize/move/resize/focus/restore — `focus`/`restore` need `APPLEDIVE_HEADED=1` |
 | `clipboard` | Get/set/clear the system clipboard (set/clear are audited mutations) |
@@ -151,6 +151,16 @@ no args, stdio transport.
 | `system_surface` | Open a shell surface (macOS: `notification-center`) |
 | `open` | Launch app (no activate), URL (`open -g`), or file path |
 | `policy` | Show effective consent policy, per-app mode |
+
+**Verification** — every mutating tool on an app window is automatically
+verified: appledive fingerprints the window before and after the action
+(tiny grayscale frame via CoreGraphics, ~160px) and appends a `verify:` line
+to the result — `screen changed (x% px, dirty rect)` or `no visible change`.
+Identical actions repeated within 20s get a `repeat:` streak warning so
+clients can break out of click loops instead of burning the task budget.
+Disable with `APPLEDIVE_VERIFY=0`; debug with `APPLEDIVE_DEBUG=1`.
+Windows on other Spaces or without AX exposure can't be screenshotted —
+verification silently skips those (journal still records the action).
 
 ## How locate works — measured, not guessed
 
@@ -270,6 +280,8 @@ Env vars:
 | `APPLEDIVE_GROUND_URL` | unset | CoreAI vision-server endpoint (verified via `/v1/models`); unset = lazy-spawn llm-server with local bundle |
 | `APPLEDIVE_COREAI_SERVER` | auto | `llm-server` binary path for the grounder |
 | `APPLEDIVE_COREAI_BUNDLE` | auto | `.aimodel` bundle dir for the grounder |
+| `APPLEDIVE_VERIFY` | on | `0` disables before/after screen-change verification on mutations |
+| `APPLEDIVE_DEBUG` | unset | `1` logs verify-path diagnostics to stderr |
 
 ## Development
 

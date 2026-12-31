@@ -76,23 +76,28 @@ enum Locate {
 
     // MARK: - cascade
 
-    /// Locate `target` in `app`. Returns nil when nothing matches.
-    /// `useModel` enables the VLM last resort (local specialist grounder,
-    /// then fm); off by default.
+    /// Locate `target` in `app`. Returns the hit plus near-miss hints for the
+    /// failure message (closest candidates each tier saw, even below
+    /// threshold). `useModel` enables the VLM last resort; off by default.
     static func find(
         app: String,
         target: String,
         maxSide: Int = 1600,
         useModel: Bool = false
-    ) async throws -> Hit? {
-        if let hit = try await viaAX(app: app, target: target) { return hit }
-        if let hit = try await viaOCR(app: app, target: target, maxSide: maxSide) {
-            return hit
-        }
+    ) async throws -> (Hit?, [String]) {
+        var hints: [String] = []
+        let ax = try await viaAX(app: app, target: target)
+        if let hit = ax.0 { return (hit, []) }
+        if let hint = ax.1 { hints.append(hint) }
+        let ocr = try await viaOCR(app: app, target: target, maxSide: maxSide)
+        if let hit = ocr.0 { return (hit, []) }
+        if let hint = ocr.1 { hints.append(hint) }
         if useModel {
-            return try await viaModel(app: app, target: target, maxSide: maxSide)
+            if let hit = try await viaModel(app: app, target: target, maxSide: maxSide) {
+                return (hit, [])
+            }
         }
-        return nil
+        return (nil, hints)
     }
 
     // MARK: 1. accessibility tree
@@ -104,11 +109,17 @@ enum Locate {
         var x: Double, y: Double, w: Double, h: Double
     }
 
-    private static func viaAX(app: String, target: String) async throws -> Hit? {
+    private static func viaAX(app: String, target: String) async throws -> (Hit?, String?) {
         guard let data = try await Desktop.data(
             ["snapshot", "-i", "--include-bounds", "--app", app], timeout: 30
         ) as? [String: Any],
-            let tree = data["tree"] as? [String: Any] else { return nil }
+            let tree = data["tree"] as? [String: Any] else { return (nil, nil) }
+
+        // Refs returned here resolve through the same snapshot — record the
+        // app so ref-scoped actions get per-app policy + verification.
+        if let sid = data["snapshot_id"] as? String {
+            await Policy.RefIndex.shared.record(snapshotId: sid, app: app)
+        }
 
         // Window rect for window-relative coords (tree.bounds mirrors it).
         var wx = 0.0, wy = 0.0
@@ -149,46 +160,54 @@ enum Locate {
                 similarity("\(target) \(el.role)", el.name),
                 similarity(target, "\(el.role) \(el.name)")
             )
-            if s >= 0.55, s > (best?.score ?? -1) { best = (s, el) }
+            if s > (best?.score ?? -1) { best = (s, el) }
         }
-        guard let (score, el) = best else { return nil }
-        return Hit(
+        guard let (score, el) = best else { return (nil, nil) }
+        guard score >= 0.55 else {
+            guard score > 0.25 else { return (nil, nil) }
+            return (nil, "closest AX match: \(el.role) \"\(el.name)\" (score \(String(format: "%.2f", score)))")
+        }
+        return (Hit(
             via: "ax", ref: el.ref,
             x: el.x + el.w / 2 - wx, y: el.y + el.h / 2 - wy,
             label: "\(el.role) \"\(el.name)\"",
             confidence: score, windowId: windowId, shotPath: nil
-        )
+        ), nil)
     }
 
     // MARK: 2. OCR text boxes
 
     private static func viaOCR(
         app: String, target: String, maxSide: Int
-    ) async throws -> Hit? {
+    ) async throws -> (Hit?, String?) {
         let shot = try await Capture.screenshot(app: app, screen: nil, maxSide: maxSide)
         defer { try? FileManager.default.removeItem(atPath: shot.path) }
-        guard shot.windowId != nil, shot.windowWidth > 0 else { return nil }
+        guard shot.windowId != nil, shot.windowWidth > 0 else { return (nil, nil) }
 
         let lines: [OCR.Line]
         do {
             lines = try OCR.recognize(pngAt: shot.path)
         } catch {
-            return nil
+            return (nil, nil)
         }
         var best: (score: Double, line: OCR.Line)?
         for line in lines where line.text.count >= 2 {
             let s = similarity(target, line.text)
-            if s >= 0.6, s > (best?.score ?? -1) { best = (s, line) }
+            if s > (best?.score ?? -1) { best = (s, line) }
         }
-        guard let (score, line) = best else { return nil }
+        guard let (score, line) = best else { return (nil, nil) }
+        guard score >= 0.6 else {
+            guard score > 0.3 else { return (nil, nil) }
+            return (nil, "closest OCR text: \"\(line.text)\" (score \(String(format: "%.2f", score)))")
+        }
         let s = Capture.scale(of: shot)
-        return Hit(
+        return (Hit(
             via: "ocr", ref: nil,
             x: (line.x + line.w / 2) / s,
             y: (line.y + line.h / 2) / s,
             label: "\"\(line.text)\"",
             confidence: score, windowId: shot.windowId, shotPath: nil
-        )
+        ), nil)
     }
 
     // MARK: 3. specialist VLM (opt-in)
