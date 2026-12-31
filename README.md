@@ -149,7 +149,8 @@ real windows (Safari web content, TextEdit). Results on this machine:
 |---|---|---|---|
 | AX fuzzy-match | ~all labeled controls | ~100% | instant, returns a `ref` — the primary path |
 | Vision OCR + text match | ~18% of targets | **86%** (6/7) | deterministic, ~0.5s per window; blind to icon-only toolbars |
-| **LFM3-VL-2B-ComputerUse** (llama.cpp) | 13/15 | **73%** (11/15) TextEdit | specialist GUI model, **~1.4s** — the model tier |
+| **LFM3-VL-2B-ComputerUse** (CoreAI, int4) | 15/15 | **83%** (25/30) TextEdit | specialist GUI model, **~2s** — the model tier |
+| LFM3-VL-2B-ComputerUse (llama.cpp Q4_K_M) | 13/15 | 77% (23/30) TextEdit | same weights via GGUF, ~3s |
 | UI-TARS-7B-DPO-4bit (MLX) | 15/15 | 67% (10/15) TextEdit | specialist GUI model, ~11s/call — slower, heavier |
 | Qwen3-VL-2B-4bit (MLX) | most | 17% | generalist VLM, ~2-3s |
 | ShowUI-2B-4bit (MLX) | ~1/15 | ~0% | needs its native prompt format; deprioritized |
@@ -159,14 +160,22 @@ Consequences baked into the design:
 
 - `locate`/`click target` cascade **AX → OCR → (opt-in) model**. An AX hit
   upgrades to a semantic ref click — better than any pixel.
-- The model tier is **LFM3-VL-2B-ComputerUse** (Liquid AI fine-tune, GGUF via
-  `llama-server`) — measured best-in-class locally: 73% @ ~1.4s on TextEdit,
-  beating UI-TARS-7B (67% @ 11.4s) at a third the size. `Grounder.swift`
-  lazy-spawns `llama-server` on first `model=true` call (ports 8766-8770,
-  adopts an already-running compatible server), parses the model's four
-  observed coordinate formats, and falls back to `fm` grounding if the
-  server can't start. `APPLEDIVE_GROUND_URL` points at any compatible
-  OpenAI-style endpoint instead.
+- The model tier is **LFM3-VL-2B-ComputerUse** with two interchangeable
+  backends in `Grounder.swift`:
+  - **CoreAI `llm-server`** (preferred): the `.aimodel` export from
+    [`lfm3-vl-coreai`](https://github.com/shlomokabareti/lfm3-vl-coreai) —
+    int4 decoder + int4 vision in a ~1.5 GB bundle, measured **25/30 @
+    ~2s** on TextEdit (see `benchmarks/COREAI.md`). Streams with
+    early-abort at the first coordinate and un-pads the server-side
+    1024px pad strategy. Enable with `APPLEDIVE_GROUND_BACKEND=coreai`;
+    lazy-spawns `llm-server` on ports 8790-8794 when the bundle +
+    `~/Projects/coreai-models` build are present.
+  - **llama.cpp `llama-server`** (GGUF + mmproj): 23/30 @ ~3s, lazy-spawn
+    on ports 8766-8770 as before.
+  Both parse the model's observed coordinate formats and fall back to
+  `fm` grounding if the server can't start. `APPLEDIVE_GROUND_URL`
+  points at any running compatible server — the backend is auto-detected
+  from `/v1/models` (`capabilities`/`owned_by: coreai` ⇒ CoreAI protocol).
 - `fm` is kept for what it's actually good at: screen **comprehension**
   (`decide`, `look` + `question`) — ~0.5s warm via the persistent
   `fm serve` endpoint it now spawns lazily (falls back to `fm respond`).
@@ -188,7 +197,20 @@ Reproduce: `python3 benchmarks/ground.py --app Safari --app TextEdit`
 
 ### Grounder setup (optional)
 
-The model tier needs two GGUFs (~1.5 GB) from
+Two interchangeable backends; AX+OCR cover the common case without either.
+
+**CoreAI (preferred)** — export the `.aimodel` bundle once via
+[`lfm3-vl-coreai`](https://github.com/shlomokabareti/lfm3-vl-coreai)
+(`scripts/setup.sh && scripts/export.sh`), which lands it at
+`~/.local/share/appledive/models/lfm3-vlm-4bit-vq/lfm3_vl_2b_computeruse`,
+with a built `llm-server` at
+`~/Projects/coreai-models/.build/out/Products/{Release,Debug}/llm-server`.
+Then `APPLEDIVE_GROUND_BACKEND=coreai` makes `model=true` calls lazy-spawn
+it on ports 8790-8794 (~10-20s model load once, ~2s per locate after).
+`APPLEDIVE_COREAI_SERVER` / `APPLEDIVE_COREAI_BUNDLE` override the binary
+and bundle paths.
+
+**llama.cpp** — the model tier needs two GGUFs (~1.5 GB) from
 <https://huggingface.co/Uddipan242/LFM3-VL-2B-ComputerUse> (`gguf/` dir):
 
 ```bash
@@ -201,8 +223,9 @@ brew install llama.cpp   # provides /opt/homebrew/bin/llama-server
 ```
 
 First `model=true` call lazy-spawns `llama-server` (~25s model load once);
-subsequent calls ~1.4s. `APPLEDIVE_GROUND_URL=http://127.0.0.1:PORT` uses an
-already-running compatible server instead of spawning.
+subsequent calls ~3s. `APPLEDIVE_GROUND_URL=http://127.0.0.1:PORT` uses an
+already-running compatible server instead of spawning — the backend
+(CoreAI vs llama.cpp protocol) is auto-detected from `/v1/models`.
 
 ## Policy & safety
 
@@ -250,7 +273,10 @@ Env vars:
 | `APPLEDIVE_MODE` | config/`act` | `readonly` disables all mutations |
 | `APPLEDIVE_HEADED` | unset | `1` enables physical-input tools (`drag`) |
 | `APPLEDIVE_AD_BIN` | auto-detect | Override agent-desktop binary path |
-| `APPLEDIVE_GROUND_URL` | unset | OpenAI-compatible grounder endpoint; unset = lazy-spawn llama-server with local GGUFs |
+| `APPLEDIVE_GROUND_URL` | unset | OpenAI-compatible grounder endpoint (backend auto-detected); unset = lazy-spawn per `APPLEDIVE_GROUND_BACKEND` |
+| `APPLEDIVE_GROUND_BACKEND` | unset | `coreai` = lazy-spawn CoreAI `llm-server` (8790-8794); unset = llama.cpp GGUFs (8766-8770) |
+| `APPLEDIVE_COREAI_SERVER` | auto | `llm-server` binary path for the CoreAI backend |
+| `APPLEDIVE_COREAI_BUNDLE` | auto | `.aimodel` bundle dir for the CoreAI backend |
 
 ## Development
 
