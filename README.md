@@ -123,6 +123,7 @@ no args, stdio transport.
 | `locate` | Find element by description — cascade: AX fuzzy-match (returns `ref`) → Vision OCR text match → optional VLM (`model=true`). Does not click |
 | `ocr` | All visible text via on-device Vision OCR, with pixel bounding boxes — deterministic, ~ms, no model |
 | `decide` | Ask the on-device model a question about the screen — private, free |
+| `judge` | Typed decisions via local d1-2B (`/v1/systemone`): noul/choice/score/number/box questions over text, JSON, or a screenshot — calibrated probabilities, one forward pass, zero generated tokens. Low confidence → escalate, don't guess |
 | `inspect` | Read one element property/state by `ref` (text/value/title/bounds/role/states, or visible/enabled/checked/focused/expanded/selected) — cheaper than a fresh snapshot |
 | `displays` | Connected displays with bounds and scale factor — for multi-monitor coordinate mapping |
 | `apps` | Running GUI applications (pid, name, active) |
@@ -232,6 +233,31 @@ and bundle paths. `APPLEDIVE_GROUND_URL=http://127.0.0.1:PORT` uses an
 already-running CoreAI vision server instead of spawning (verified via
 `/v1/models`).
 
+### Decision model — d1-2B (optional, for `judge`)
+
+`judge` proxies Liquid's **d1-2B** decision model — calibrated typed answers
+(noul/choice/score/number/box) in one forward pass, zero generated tokens.
+It is not part of coreai-models; run the official GGUF via llama.cpp:
+
+```bash
+# one-time (~2GB)
+curl -L -o ~/.local/share/d1/d1-2B-Q8_0.gguf \
+  https://huggingface.co/LiquidAI/d1-2B-GGUF/resolve/main/d1-2B-Q8_0.gguf
+curl -L -o ~/.local/share/d1/mmproj-d1-2B-Q8_0.gguf \
+  https://huggingface.co/LiquidAI/d1-2B-GGUF/resolve/main/mmproj-d1-2B-Q8_0.gguf
+
+# serve (text+image decisions; omit --mmproj for text-only)
+llama-server -m ~/.local/share/d1/d1-2B-Q8_0.gguf \
+  --mmproj ~/.local/share/d1/mmproj-d1-2B-Q8_0.gguf \
+  -b 8192 -ub 8192 --port 8095
+```
+
+`APPLEDIVE_D1_URL` overrides the endpoint (default `http://127.0.0.1:8095`);
+`status` reports whether it's up. Q8_0 keeps `number`/`box` answers faithful —
+Q4_K_M shifts them. Note zero-shot sensitivity: phrase `state` as structured
+JSON and `instructions` precisely, batch redundant questions per call, and
+treat confidence < ~0.7 as "escalate" rather than a verdict.
+
 ## Policy & safety
 
 - **Headless always.** appledive never passes `--headed` unless
@@ -279,6 +305,7 @@ Env vars:
 | `APPLEDIVE_HEADED` | unset | `1` enables physical-input tools (`drag`) |
 | `APPLEDIVE_AD_BIN` | auto-detect | Override agent-desktop binary path |
 | `APPLEDIVE_GROUND_URL` | unset | CoreAI vision-server endpoint (verified via `/v1/models`); unset = lazy-spawn llm-server with local bundle |
+| `APPLEDIVE_D1_URL` | `http://127.0.0.1:8095` | d1-2B decision server (`llama-server /v1/systemone`) for `judge` |
 | `APPLEDIVE_COREAI_SERVER` | auto | `llm-server` binary path for the grounder |
 | `APPLEDIVE_COREAI_BUNDLE` | auto | `.aimodel` bundle dir for the grounder |
 | `APPLEDIVE_VERIFY` | on | `0` disables before/after screen-change verification on mutations |

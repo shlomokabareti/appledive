@@ -175,6 +175,19 @@ private struct OcrArgs: Decodable, Sendable {
     var maxSide: Int?
 }
 
+private struct JudgeArgs: Decodable, Sendable {
+    /// JSON object of named questions in d1's schema, e.g.
+    /// {"done": {"type":"noul","instructions":"Is the task complete?"},
+    ///  "next": {"type":"choice","instructions":"What next?",
+    ///           "criteria":{"wait":"...","click_save":"..."}}}
+    var questions: String
+    var state: String?
+    var app: String?
+    var maxSide: Int?
+    var abstainBelow: Double?
+    var scoreReadout: String?
+}
+
 private struct ClickArgs: Decodable, Sendable {
     var ref: String?
     var app: String?
@@ -367,6 +380,12 @@ func registerTools(on server: Server) async {
         let adData = ad["data"] ?? ad
         let fmOK = await Eyes.isAvailable()
         let fmLine = fmOK ? "available (\(await Eyes.modelName()))" : await Eyes.unavailableReason()
+        let d1Base = ProcessInfo.processInfo.environment["APPLEDIVE_D1_URL"]
+            ?? "http://127.0.0.1:8095"
+        var d1Req = URLRequest(url: URL(string: d1Base + "/health")!)
+        d1Req.timeoutInterval = 1.5
+        let d1Line = (try? await URLSession.shared.data(for: d1Req)) != nil
+            ? "up (\(d1Base))" : "down — judge unavailable (start llama-server d1-2B)"
         let cfg = Policy.loadConfig()
         let client = ctx.clientInfo?.name ?? "unknown"
         return ok("""
@@ -375,6 +394,7 @@ func registerTools(on server: Server) async {
 
         eyes (fm / Foundation Models): \(fmLine)
         grounder (LFM3-VL-2B-ComputerUse): \(Grounder.isConfigured() ? "configured (CoreAI llm-server, lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL or export a CoreAI bundle")
+        decision (d1-2B): \(d1Line)
         policy: global=\(Policy.globalMode.rawValue), headed=\(Policy.headedEnabled), \
         allowApps=\(cfg.allowApps?.joined(separator: ",") ?? "*"), \
         denyApps=\(cfg.denyApps?.joined(separator: ",") ?? "-"), \
@@ -1127,6 +1147,82 @@ func registerTools(on server: Server) async {
         let scope = args.app.map { "the \($0) window" } ?? "the screen"
         let answer = try await Eyes.ask("\(args.question) (looking at \(scope))", imagePath: shot.path)
         return ok(answer)
+    }
+
+    await server.addTool(
+        Tool(
+            name: "judge",
+            description: """
+            Ask the local decision model (Liquid d1-2B via llama.cpp
+            /v1/systemone) typed questions about a state — one forward pass,
+            calibrated probabilities, zero generated tokens. Question types:
+            noul (yes/no -> P(yes)), choice (named options -> pick +
+            probabilities; "multiple": true for independent P(yes) each),
+            score (ordered levels), number (estimate over "range"), box/boxes
+            (localize in an image). `state` is text/JSON; `app` attaches that
+            window's screenshot as an image. Batch many questions per call —
+            they share one pass. Use for done?/which-element?/risky?/wait-vs-
+            act verdicts; low confidence means escalate, don't guess.
+            Requires a running server: APPLEDIVE_D1_URL (default
+            http://127.0.0.1:8095), e.g. `llama-server -m d1-2B-Q8_0.gguf
+            --mmproj mmproj-d1-2B-Q8_0.gguf -b 8192 -ub 8192`.
+            """,
+            inputSchema: schema([
+                "questions": prop("string", "JSON object of named questions (d1 schema: type, instructions, criteria)"),
+                "state": prop("string", "Text or JSON describing the situation (OCR dump, task context, ...)"),
+                "app": appProp,
+                "maxSide": maxSideProp,
+                "abstainBelow": prop("number", "Choice: pick the explicit 'I don't know' option when the best other option's renormalized probability is below this (0-1)"),
+                "scoreReadout": prop("string", "Score readout: mean | median | argmax (default median)"),
+            ], required: ["questions"])
+        ),
+        arguments: JudgeArgs.self
+    ) { args, _ in
+        guard let qData = args.questions.data(using: .utf8),
+              let questions = try? JSONSerialization.jsonObject(with: qData) as? [String: Any] else {
+            return fail("questions must be a JSON object, e.g. {\"done\":{\"type\":\"noul\",\"instructions\":\"Is it done?\"}}")
+        }
+        var body: [String: Any] = ["questions": questions]
+        if let state = args.state, !state.isEmpty { body["state"] = state }
+        if let app = args.app {
+            do {
+                let shot = try await Capture.screenshot(
+                    app: app, screen: nil, maxSide: args.maxSide ?? 1280
+                )
+                defer { try? FileManager.default.removeItem(atPath: shot.path) }
+                let png = try Data(contentsOf: URL(fileURLWithPath: shot.path))
+                body["images"] = ["data:image/png;base64,\(png.base64EncodedString())"]
+            } catch {
+                return fail("judge: screenshot failed — \(error.localizedDescription)")
+            }
+        }
+        if let ab = args.abstainBelow { body["abstain_below"] = ab }
+        if let sr = args.scoreReadout { body["score_readout"] = sr }
+
+        let base = ProcessInfo.processInfo.environment["APPLEDIVE_D1_URL"]
+            ?? "http://127.0.0.1:8095"
+        var req = URLRequest(url: URL(string: base + "/v1/systemone")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = 60
+
+        let started = Date()
+        let data: Data
+        do {
+            (data, _) = try await URLSession.shared.data(for: req)
+        } catch {
+            return fail("decision model unreachable at \(base) — \(error.localizedDescription). Start it: llama-server -m d1-2B-Q8_0.gguf --mmproj mmproj-d1-2B-Q8_0.gguf -b 8192 -ub 8192")
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        guard let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return fail("decision model returned non-JSON: \(String(decoding: data.prefix(300), as: UTF8.self))")
+        }
+        let usage = resp["usage"] as? [String: Any] ?? [:]
+        let inTok = usage["input_tokens"] as? Int ?? 0
+        var out = "decision: \(Int(elapsed * 1000))ms, \(inTok) tokens in, 0 out (single forward pass)\n"
+        out += jsonText(resp["answers"] ?? resp)
+        return ok(out)
     }
 
     // MARK: extended read primitives
