@@ -1153,16 +1153,19 @@ func registerTools(on server: Server) async {
         Tool(
             name: "judge",
             description: """
-            Ask the local decision model (Liquid d1-2B via llama.cpp
-            /v1/systemone) typed questions about a state — one forward pass,
-            calibrated probabilities, zero generated tokens. Question types:
-            noul (yes/no -> P(yes)), choice (named options -> pick +
-            probabilities; "multiple": true for independent P(yes) each),
-            score (ordered levels), number (estimate over "range"), box/boxes
-            (localize in an image). `state` is text/JSON; `app` attaches that
-            window's screenshot as an image. Batch many questions per call —
-            they share one pass. Use for done?/which-element?/risky?/wait-vs-
-            act verdicts; low confidence means escalate, don't guess.
+            Ask the local decision model (Liquid d1-2B via /v1/systemone)
+            typed questions about a state — one forward pass, calibrated
+            probabilities, zero generated tokens. Question types served:
+            noul (yes/no -> P(yes), optional {"true","false"} criteria),
+            choice (named options -> pick + probabilities; ask one noul
+            per option for multi-select), score (2-10 ordered levels).
+            `state` is text/JSON; `app` attaches that window's screenshot
+            as an image — d1-2B is vision-native, so perceptual questions
+            ("does the display show X?") verify as reliably as text ones.
+            Batch many questions per call — they share one pass. Ask
+            concrete perceptual questions; abstract goal-inference
+            ("is the task complete?") calibrates poorly. Low confidence
+            means escalate, don't guess.
             Requires a running server: APPLEDIVE_D1_URL (default
             http://127.0.0.1:8095), e.g. `llama-server -m d1-2B-Q8_0.gguf
             --mmproj mmproj-d1-2B-Q8_0.gguf -b 8192 -ub 8192`.
@@ -1209,10 +1212,19 @@ func registerTools(on server: Server) async {
 
         let started = Date()
         let data: Data
+        let http: HTTPURLResponse?
         do {
-            (data, _) = try await URLSession.shared.data(for: req)
+            let (d, resp) = try await URLSession.shared.data(for: req)
+            data = d
+            http = resp as? HTTPURLResponse
         } catch {
             return fail("decision model unreachable at \(base) — \(error.localizedDescription). Start it: llama-server -m d1-2B-Q8_0.gguf --mmproj mmproj-d1-2B-Q8_0.gguf -b 8192 -ub 8192")
+        }
+        // URLSession does not throw on 4xx/5xx — without this check an
+        // invalid question or oversized image returns the error JSON as a
+        // successful "decision", silently zeroing every probability.
+        if let code = http?.statusCode, !(200..<300).contains(code) {
+            return fail("decision model HTTP \(code): \(String(decoding: data.prefix(300), as: UTF8.self))")
         }
         let elapsed = Date().timeIntervalSince(started)
         guard let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

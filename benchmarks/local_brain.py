@@ -2,9 +2,11 @@
 """Local-brain loop benchmark: LFM3-1.7B proposes, appledive acts, d1-2B judges.
 
 Same protocol as tasks_loop.md (state -> judge -> act, cap 15) but the brain
-is the local LFM3-1.7B-4bit chat model and the judge is d1-2B. Two judge
-backends: `native` posts directly to the systemone-runner (:8096, the same
-request shape appledive's judge tool sends); `gguf` uses :8095 llama.cpp.
+is the local LFM3-1.7B chat model and the judge is d1-2B — asked through
+appledive's native `judge` tool, which attaches the app screenshot so the
+vision-native judge sees pixels + state text in one forward pass. Two judge
+backends (APPLEDIVE_D1_URL): `native` -> systemone-runner :8096,
+`gguf` -> llama.cpp :8095.
 
 Every orchestration event and every tool call lands in one JSONL transcript.
 
@@ -24,7 +26,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from loop_driver import MCP, DEFAULT_BIN  # noqa: E402
 
-BRAIN_DEFAULT = "http://127.0.0.1:8098"
+BRAIN_DEFAULT = "http://127.0.0.1:8097"  # LFM3-1.7B f16 (8098 = 4bit)
 JUDGE_URLS = {"native": "http://127.0.0.1:8096", "gguf": "http://127.0.0.1:8095"}
 DONE_THRESHOLD = 0.7
 STUCK_THRESHOLD = 0.6
@@ -171,39 +173,13 @@ class Brain:
         return msg, {"tool": "PARSE_FAIL", "args": {"raw": content[:200]}}, dt
 
 
-class Judge:
-    """d1-2B via /v1/systemone — same request shape as appledive's judge tool."""
-
-    def __init__(self, base):
-        self.url = base.rstrip("/") + "/v1/systemone"
-        self.calls = 0
-        self.latency = 0.0
-
-    def ask(self, goal, observation, app=None):
-        state = f"Task: {goal}\n\nObserved state:\n{observation[:6000]}"
-        questions = {
-            "done": {"type": "noul",
-                     "instructions": "Is the task fully complete — the goal "
-                                     "state is visibly achieved in the observed state?"},
-            "stuck": {"type": "noul",
-                      "instructions": "Is the agent unable to make progress "
-                                      "(repeated failures, dead end, missing element)?"},
-        }
-        body = {"state": {"context": state}, "questions": questions}
-        resp, dt = post_json(self.url, body, timeout=120)
-        self.calls += 1
-        self.latency += dt
-        answers = resp.get("answers", resp)
-        return answers, dt
-
-
 class Driver:
     def __init__(self, transcript_path, brain_base, judge_kind, cap, bin_path=None):
         os.environ["APPLEDIVE_D1_URL"] = JUDGE_URLS[judge_kind]
         self.mcp = MCP([bin_path or DEFAULT_BIN, "mcp"])
         self.brain = Brain(brain_base)
-        self.judge = Judge(JUDGE_URLS[judge_kind])
         self.cap = cap
+        self.judge_calls = 0
         self.transcript_path = transcript_path
         self._opened = set()
         os.makedirs(os.path.dirname(transcript_path) or ".", exist_ok=True)
@@ -224,6 +200,73 @@ class Driver:
 
     def note(self, text):
         self._log({"kind": "note", "text": text})
+
+    @staticmethod
+    def _activate(app):
+        """CGEvent delivery (pixel clicks, key combos) only reaches the
+        KEY window — re-assert frontmost. @ref AX actions don't need this.
+        Escaped: app names are model-influenced strings."""
+        if not app:
+            return
+        safe = app.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run([
+            "osascript", "-e",
+            f'tell application "System Events" to set frontmost of '
+            f'(first process whose name is "{safe}") to true'],
+            capture_output=True)
+        time.sleep(0.3)
+
+    def judge_ask(self, goal, observation, app, done_instructions=None):
+        """d1-2B via appledive's native `judge` tool — one /v1/systemone
+        pass over state text + the app's screenshot. d1-2B is a
+        post-trained LFM3-VL checkpoint: it perceives pixels AND returns
+        calibrated probabilities, so visual tasks are verifiable natively.
+        Question phrasing is load-bearing — see the `done` question below.
+        `done_instructions` optionally replaces the generic done question
+        with a task-specific perceptual one (see JUDGE_QUESTIONS)."""
+        state = f"Task: {goal}\n\nObserved state:\n{observation[:6000]}"
+        # d1 verifies PERCEPTION, not goal-inference (ablation on identical
+        # screenshots): abstract "is the goal achieved?" -> 0.06 even with
+        # CORRECT on screen; bare evidential question -> 0.92. Task-specific
+        # perceptual predicates are better still — they name the observable.
+        questions = {
+            "done": {"type": "noul",
+                     "instructions": done_instructions or
+                     "Does this app window show confirmation that the last "
+                     "action was correct?"},
+            "stuck": {"type": "noul",
+                      "instructions": "Has the agent already attempted actions "
+                                      "and failed repeatedly — the same action "
+                                      "looping, a dead end, or an element that "
+                                      "remains unreachable after tries? A fresh "
+                                      "task with no actions yet is NOT stuck."},
+        }
+        args = {"questions": json.dumps(questions), "state": state}
+        if app:
+            args["app"] = app
+        self.judge_calls += 1
+        res = self.call("judge", args)
+        text = res.get("text", "") if isinstance(res, dict) else str(res)
+        payload = text.split("\n", 1)[1] if "\n" in text else text
+        try:
+            answers = json.loads(payload)
+        except json.JSONDecodeError:
+            answers = {}
+        # isError covers Capture failures; a parsed {"error": ...} body
+        # covers systemone HTTP 4xx/5xx (Tools.swift returns ok() on
+        # non-200 — fixed there too, but stay defensive here). Either way,
+        # degrade to a text-only pass rather than losing the signal.
+        degraded = res.get("isError") or "error" in answers or not answers
+        if degraded and args.get("app"):
+            args.pop("app")
+            res = self.call("judge", args)
+            text = res.get("text", "") if isinstance(res, dict) else str(res)
+            payload = text.split("\n", 1)[1] if "\n" in text else text
+            try:
+                answers = json.loads(payload)
+            except json.JSONDecodeError:
+                answers = {}
+        return answers
 
     _INTERACTIVE = ("button", "link", "menuitem", "checkbox", "textfield",
                     "textarea", "searchfield", "popupbutton", "incrementor",
@@ -273,21 +316,22 @@ class Driver:
         # ("target": 7) — coerce rather than crash the episode.
         target = str(args.get("target") or "")
         if tool == "click":
-            # Pixel clicks are CGEventPostToPid — AppKit delivers mouseDown
-            # only to the KEY window, so the target must be frontmost. On a
-            # machine where the user lives in another app (Rex re-fronts
-            # itself), frontmost decays between steps; re-assert per click.
-            if a:
-                subprocess.run([
-                    "osascript", "-e",
-                    f'tell application "System Events" to set frontmost of '
-                    f'(first process whose name is "{a}") to true'],
-                    capture_output=True)
-                time.sleep(0.3)
+            if not target:
+                return {"error": "click needs a target element name"}
             # refs look like @<window>:e<N>; bare names go through appledive's
-            # AX->OCR->VLM target resolution instead.
+            # AX->OCR->VLM target resolution instead. The @ is load-bearing:
+            # Policy.app(forRef:) and audited() verification parse it —
+            # stripping it silently disables per-app policy + pixel diff.
             if target.startswith("@") or re.fullmatch(r"[\w-]+:e\d+", target):
-                return self.call("click", {"ref": target.lstrip("@")})
+                ref = target if target.startswith("@") else "@" + target
+                return self.call("click", {"ref": ref})
+            # Pixel/target clicks are CGEventPostToPid — AppKit delivers
+            # mouseDown only to the KEY window, so the target must be
+            # frontmost. On a machine where the user lives in another app
+            # (Rex re-fronts itself), frontmost decays between steps;
+            # re-assert per click. (@ref clicks are headless AX actions
+            # and need no activation.)
+            self._activate(a)
             cargs = {"target": target, "model": True}
             if a:
                 cargs["app"] = a
@@ -310,12 +354,14 @@ class Driver:
                 targs["app"] = a
             return self.call("type", targs)
         if tool == "press":
+            # Key combos are CGEvent too — same key-window requirement.
+            self._activate(a)
             pargs = {"combo": args.get("combo", "return")}
             if a:
                 pargs["app"] = a
             return self.call("press", pargs)
         if tool == "set_value":
-            ref = self.find_ref(a, target)
+            ref = self.find_ref(a, target, editable_only=True)
             if not ref:
                 return {"error": f"set_value: no element matching {target!r}"}
             return self.call("set_value", {"ref": ref,
@@ -367,7 +413,10 @@ class Driver:
         parse_fails = 0
         for step in range(1, self.cap + 1):
             result["steps"] = step
-            answers, jdt = self.judge.ask(goal, obs_raw)
+            jt0 = time.time()
+            answers = self.judge_ask(goal, obs_raw, app,
+                                     JUDGE_QUESTIONS.get(name))
+            jdt = time.time() - jt0
             done_p = _prob(answers, "done")
             stuck_p = _prob(answers, "stuck")
             self.note(f"step {step}: judge done={done_p:.3f} "
@@ -377,7 +426,10 @@ class Driver:
                 result.update(success=bool(grade_ok), end="judge_done",
                               grade=grade_note)
                 break
-            if stuck_p >= STUCK_THRESHOLD:
+            # `stuck` is a trajectory property — the judge can't know the
+            # agent is stuck before it has acted (step-1 false positive on
+            # no-AX surfaces: empty AX tree reads as "element not found").
+            if step >= 3 and stuck_p >= STUCK_THRESHOLD:
                 result["escalations"].append(f"step {step}: judge stuck={stuck_p:.2f}")
                 result["end"] = "escalated_stuck"
                 break
@@ -400,16 +452,25 @@ class Driver:
             sig = json.dumps({"t": tool, "a": args}, sort_keys=True)
             repeat = repeat + 1 if sig == last_sig else 0
             last_sig = sig
-            if tool in ("done", "stuck"):
-                if tool == "done":
-                    grade_ok, grade_note = grade(self, app)
-                    result.update(success=bool(grade_ok), end="brain_done",
-                                  grade=grade_note)
-                else:
-                    result["escalations"].append(
-                        f"step {step}: brain stuck: {args.get('reason','')[:80]}")
-                    result["end"] = "escalated_stuck"
+            rejected_done = None
+            if tool == "stuck":
+                result["escalations"].append(
+                    f"step {step}: brain stuck: {args.get('reason','')[:80]}")
+                result["end"] = "escalated_stuck"
                 break
+            if tool == "done":
+                grade_ok, grade_note = grade(self, app)
+                if grade_ok:
+                    result.update(success=True, end="brain_done",
+                                  grade=grade_note)
+                    break
+                # The brain proposes done; verification disposes. A wrong
+                # claim is rejected back as a tool result and the episode
+                # continues — instant-fail on a bad guess wastes the run.
+                result["escalations"].append(
+                    f"step {step}: brain done rejected: {grade_note}")
+                rejected_done = ("done rejected — verification says the goal "
+                                 f"is NOT achieved ({grade_note}). Keep working.")
             if tool == "PARSE_FAIL":
                 parse_fails += 1
                 result["escalations"].append(f"step {step}: brain parse fail")
@@ -433,7 +494,8 @@ class Driver:
                         f"step {step}: same call x{REPEAT_LIMIT}")
                     result["end"] = "escalated_repeat"
                     break
-                obs_result = self.execute(tool, args, app)
+                obs_result = ({"error": rejected_done} if rejected_done
+                              else self.execute(tool, args, app))
             result_text = obs_result.get("text", "") if isinstance(obs_result, dict) \
                 else str(obs_result)
             err = obs_result.get("error") if isinstance(obs_result, dict) else None
@@ -508,7 +570,10 @@ def _elements_first(text):
 
 def _prob(answers, name):
     a = answers.get(name) or {}
-    for key in ("probability", "p_yes", "score", "value"):
+    # systemone answer shapes: noul -> {"noul": P}; choice/score ->
+    # {"confidence": P, "probabilities": {...}}.
+    for key in ("noul", "probability", "p_yes", "confidence", "score",
+                "value"):
         if isinstance(a.get(key), (int, float)):
             return float(a[key])
     # choice-style answers: {"answer": ..., "probabilities": {...}}
@@ -574,6 +639,21 @@ def setup_noax(d):
     time.sleep(0.5)
 
 
+# Task-specific perceptual done-questions for the d1 judge. d1-2B verifies
+# what it can SEE, not abstract goal completion — each question names the
+# concrete observable (display value, document text, on-screen confirmation).
+# These mirror what grade() checks, phrased as perception.
+JUDGE_QUESTIONS = {
+    "T1": "Does the Calculator window show the number 408 on its display?",
+    "T2": "Does the TextEdit document contain the sentence 'the quick "
+          "brown fox jumps over the lazy dog'?",
+    "T3": "Does the TextEdit document show 'final version' and no longer "
+          "show 'the quick brown fox'?",
+    "T4": "Does the Calculator window show the number 1000 on its display?",
+    "T5": "Does the NoAX app window show the word CORRECT?",
+}
+
+
 def grade_noax(d, app):
     txt = d.state_raw("NoAXApp", max_lines=10, max_elements=5)
     ok = "NOAX:CORRECT" in txt
@@ -614,7 +694,11 @@ def main():
     results = []
     try:
         for tid in ids:
-            results.append(d.run_task(TASKS[tid]))
+            bt0, jc0 = d.brain.tokens, d.judge_calls
+            r = d.run_task(TASKS[tid])
+            r["brain_tokens"] = d.brain.tokens - bt0
+            r["judge_calls_t"] = d.judge_calls - jc0
+            results.append(r)
     finally:
         d.close()
 
@@ -622,7 +706,8 @@ def main():
     for r in results:
         print(f"{r['task']}: {'PASS' if r['success'] else 'FAIL'} "
               f"end={r['end']} steps={r['steps']} "
-              f"brain_tok={d.brain.tokens} judge_calls={d.judge.calls} "
+              f"brain_tok={r.get('brain_tokens', d.brain.tokens)} "
+              f"judge_calls={r.get('judge_calls_t', d.judge_calls)} "
               f"escalations={r['escalations']}")
     npass = sum(1 for r in results if r["success"])
     print(f"score: {npass}/{len(results)}")

@@ -152,19 +152,14 @@ def run_task_vl(driver, vl, shots, task, cap):
         setup(driver)
     # Pixel clicks need the target frontmost (AppKit delivers mouseDown
     # only to the key window). Process name == app name for our test apps.
-    if app:
-        import subprocess
-        subprocess.run([
-            "osascript", "-e",
-            f'tell application "System Events" to set frontmost of '
-            f'(first process whose name is "{app}") to true'],
-            capture_output=True)
-        time.sleep(0.5)
+    Driver._activate(app)
     obs_raw = driver.state_raw(app)
     history = []
     for step in range(1, cap + 1):
         result["steps"] = step
-        answers, jdt = driver.judge.ask(goal, obs_raw)
+        jt0 = time.time()
+        answers = driver.judge_ask(goal, obs_raw, app)
+        jdt = time.time() - jt0
         done_p = _prob(answers, "done")
         stuck_p = _prob(answers, "stuck")
         driver.note(f"step {step}: judge done={done_p:.3f} "
@@ -173,7 +168,9 @@ def run_task_vl(driver, vl, shots, task, cap):
             ok, note = grade(driver, app)
             result.update(success=bool(ok), end="judge_done", grade=note)
             break
-        if stuck_p >= STUCK_THRESHOLD:
+        # stuck is a trajectory property — no false positive before the
+        # agent has acted (same gate as local_brain).
+        if step >= 3 and stuck_p >= STUCK_THRESHOLD:
             result["escalations"].append(
                 f"step {step}: judge stuck={stuck_p:.2f}")
             result["end"] = "escalated_stuck"
@@ -216,15 +213,10 @@ def run_task_vl(driver, vl, shots, task, cap):
             if tool == "click":
                 # Pixel clicks need the target frontmost — re-assert per
                 # click (frontmost decays when the user lives in another app).
-                import subprocess
-                subprocess.run([
-                    "osascript", "-e",
-                    f'tell application "System Events" to set frontmost of '
-                    f'(first process whose name is "{app}") to true'],
-                    capture_output=True)
-                time.sleep(0.3)
+                Driver._activate(app)
                 res = driver.call("click", targs)
             elif tool == "press":
+                Driver._activate(app)
                 res = driver.call("press", targs)
             elif tool == "type_bare":
                 # appledive `type` requires a ref — fall back to agent-desktop
