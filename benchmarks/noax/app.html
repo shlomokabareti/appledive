@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html><head><title>NOAX-GROUND</title></head>
+<body style="margin:0;background:#1a1a2e">
+<canvas id="c" width="900" height="640"></canvas>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+// Four shapes at known positions — drawn pixels only, NO text labels, NO DOM buttons.
+// Pure visual grounding test: OCR sees nothing, AX sees nothing.
+const TARGET = (location.hash||'#green_square').slice(1);
+const shapes = [
+  {id:'red_circle',   kind:'circle', x:180, y:160, r:55, color:'#e63946'},
+  {id:'green_square', kind:'rect',   x:430, y:160, w:110, h:110, color:'#2a9d8f'},
+  {id:'blue_triangle',kind:'tri',    x:700, y:210, color:'#4361ee'},
+  {id:'yellow_star',  kind:'star',   x:455, y:430, r:60, color:'#f4a261'},
+];
+function draw(result){
+  ctx.fillStyle='#1a1a2e'; ctx.fillRect(0,0,900,640);
+  for(const s of shapes){
+    ctx.fillStyle=s.color; ctx.strokeStyle='#fff'; ctx.lineWidth=3;
+    ctx.beginPath();
+    if(s.kind==='circle'){ctx.arc(s.x,s.y,s.r,0,7);ctx.fill();ctx.stroke();}
+    else if(s.kind==='rect'){ctx.rect(s.x-s.w/2,s.y-s.h/2,s.w,s.h);ctx.fill();ctx.stroke();}
+    else if(s.kind==='tri'){ctx.moveTo(s.x,s.y-70);ctx.lineTo(s.x-60,s.y+50);ctx.lineTo(s.x+60,s.y+50);ctx.closePath();ctx.fill();ctx.stroke();}
+    else if(s.kind==='star'){for(let i=0;i<10;i++){const a=i*Math.PI/5-Math.PI/2,rr=i%2?s.r*.45:s.r;ctx[i?'lineTo':'moveTo'](s.x+rr*Math.cos(a),s.y+rr*Math.sin(a));}ctx.closePath();ctx.fill();ctx.stroke();}
+  }
+  if(result){
+    ctx.fillStyle='#fff'; ctx.font='bold 64px sans-serif'; ctx.textAlign='center';
+    ctx.fillText(result,450,600);
+  }
+}
+draw(null);
+cv.addEventListener('click',e=>{
+  const r=cv.getBoundingClientRect();
+  const x=(e.clientX-r.left)*(cv.width/r.width), y=(e.clientY-r.top)*(cv.height/r.height);
+  for(const s of shapes){
+    let hit=false;
+    if(s.kind==='circle') hit=(x-s.x)**2+(y-s.y)**2<s.r*s.r;
+    else if(s.kind==='rect') hit=Math.abs(x-s.x)<s.w/2&&Math.abs(y-s.y)<s.h/2;
+    else if(s.kind==='tri'){ /* generous bbox */ hit=Math.abs(x-s.x)<65&&y>s.y-75&&y<s.y+55; }
+    else if(s.kind==='star') hit=(x-s.x)**2+(y-s.y)**2<s.r*s.r;
+    if(hit){
+      const ok = s.id===TARGET;
+      draw(ok?'CORRECT':'WRONG');
+      document.title = ok?'NOAX:CORRECT':'NOAX:WRONG';
+      return;
+    }
+  }
+});
+</script>
+</body></html>

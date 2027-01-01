@@ -1,0 +1,181 @@
+# Local-First macOS Agent Stack — Read-Only Audit Report
+
+Repos audited: `appledive` (34 registered MCP tools in [Tools.swift](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift), plus [local_brain.py](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py) and [vl_brain.py](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py)) and `coreai-models` ([SystemOnePrompt.swift](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOnePrompt.swift), [SystemOneService.swift](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOneService.swift), [SystemOneServer.swift](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOneServer.swift), [SystemOneReadout.swift](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOneReadout.swift), [SystemOneVision.swift](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOneVision.swift)).
+
+---
+
+## 1. CONFIRMED BUGS
+
+### Critical / Broken
+
+1. **`vl_brain.py` crashes on step 1 (`AttributeError`) after `Driver.judge` removal**
+   - [vl_brain.py:168](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L168): `answers, jdt = driver.judge.ask(goal, obs_raw)` — `local_brain.py` deleted `class Judge` and `self.judge` from `Driver.__init__` ([local_brain.py:176-184](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L176-L184)).
+   - Also missing the `step >= 3` gate on `stuck_p >= STUCK_THRESHOLD` ([vl_brain.py:176](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L176)), so even after switching to `driver.judge_ask(...)` it will false-escalate on step 1 for AX-empty surfaces (`NoAXApp`).
+
+2. **`_compress_state()` blinds the text brain to all OCR text and all AX element values**
+   - [local_brain.py:497-518](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L497-L518): `_compress_state()` whitelists only `app:` / `screen:` headers and AX lines matching `_COMPRESS_ROLES`, dropping **every** OCR line (`- "408" @(x,y)`), AND line 514 explicitly strips `="value"` annotations (`re.sub(r' ="[^"]*"', "", line)`).
+   - Consequence: the brain cannot read Calculator's display (`408`, `1000`) or TextEdit's document body, even though `INSTRUCTIONS` tells it to `"Verify the goal state is visible before calling done"`.
+   - Side effect: `_elements_first()` ([local_brain.py:521-536](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L521-L536)) called right before `_compress_state()` at lines 387 and 475 is completely dead work because `_compress_state()` throws away the OCR section anyway.
+
+3. **`judge` MCP tool swallows HTTP 4xx/5xx errors as `ok(...)`, and `judge_ask()`'s text-only fallback never triggers on vision-server errors**
+   - [Tools.swift:1214-1226](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1214-L1226): `(data, _) = try await URLSession.shared.data(for: req)` discards the HTTP status code. When `systemone-runner` returns HTTP 400 `{"error": {"message": ..., "type": "invalid_request_error"}}` ([SystemOneServer.swift:37](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOneServer.swift#L37)), `Tools.swift` parses the JSON, sees `resp["answers"] == nil`, and returns `ok("decision: ...\n" + jsonText(resp))` (`isError: false`).
+   - [local_brain.py:242-247](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L242-L247): `if "screenshot failed" in text and args.get("app"):` only matches local `Capture.screenshot` errors ([Tools.swift:1199](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1199)), **not** server-side vision/context errors (which return `{"error": ...}`). When `systemone-runner` rejects an image or overflows `max_context_length`, the fallback does not fire, `judge_ask()` returns `{"error": ...}`, and `_prob()` silently returns `0.000` — silently killing the judge with no warning.
+
+4. **`click` strips the `@` prefix from AX refs, bypassing per-app policy and pixel-diff verification**
+   - [local_brain.py:302-303](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L302-L303): `return self.call("click", {"ref": target.lstrip("@")})`.
+   - [Policy.swift:190](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Policy.swift#L190): `RefIndex.snapshotId(ofRef:)` requires `guard ref.hasPrefix("@") else { return nil }`.
+   - Stripping `@` causes `Policy.app(forRef:)` ([Tools.swift:738](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L738)) to return `nil`, silently disabling per-app `denyApps`/`readonlyApps` checks AND disabling `audited()` before/after pixel verification ([Tools.swift:44](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L44)). It should normalize *with* `@` (`"@" + target.lstrip("@")`), not strip it.
+
+### High
+
+5. **`judge` MCP tool description advertises unimplemented question types**
+   - [Tools.swift:1160-1162](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1160-L1162) advertises `choice` with `"multiple": true`, `number` (over `"range"`), and `box`/`boxes`.
+   - [SystemOnePrompt.swift:74-89](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOnePrompt.swift#L74-L89) explicitly throws HTTP 400 for all of them:
+     - `multiple: true` → `"multiple choice is not served yet; ask one noul per option"` (line 75)
+     - `estimate`, `text`, `number`, `date`, `box`, `boxes` → `"type '\(type)' is not served yet (noul/choice/score only)"` (line 86).
+   - Combined with Bug #3, any agent trusting the tool schema gets a silent `isError: false` error blob.
+
+6. **`wait` MCP tool decodes `app` and silently ignores it on all non-screen waits**
+   - [Tools.swift:1032-1052](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1032-L1052): `WaitArgs.app` is accepted in the schema and used when `screen == true`, but never forwarded (`--app`) to `agent-desktop wait` for `text`, `window`, `surface`, `event`, etc.
+
+7. **Unescaped AppleScript injection + unnecessary focus-stealing on headless clicks**
+   - [local_brain.py:295-299](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L295-L299) and [vl_brain.py:157-163, 212-218](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L157-L163): interpolates LLM-supplied `a` (`args.get("app")`) directly into AppleScript (`name is "{a}"`) without escaping, and runs `osascript` + `time.sleep(0.3)` even before headless `@ref` clicks that do not require key-window focus.
+
+### Medium / Minor
+
+8. **Default brain port mismatch**: [local_brain.py:29](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L29) defaults `BRAIN_DEFAULT` to `:8098`, while the running LFM3-1.7B server is on `:8097`.
+9. **4 screenshots per step**: Each action takes `before` + `after` (with 150ms sleep) in `audited()` ([Tools.swift:44-60](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L44-L60)), then `local_brain.py:474` calls `state_raw()` (screenshot #3), then the next loop iteration at line 398 immediately calls `judge(app=app)` (screenshot #4) on the exact same unchanged frame.
+10. **Summary metrics print cumulative totals per task**: [local_brain.py:648](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L648) prints `d.brain.tokens` and `d.judge_calls` (session-wide totals) on every task line instead of per-task deltas.
+11. **`repeat` counter off-by-one & blind to 2-step cycles**: [local_brain.py:451](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L451) (`repeat = repeat + 1 if sig == last_sig else 0`) runs 3 identical calls and only stops before the 4th, and misses `A → B → A → B` oscillation.
+12. **`set_value` misses `editable_only` and `@ref` fast-path**: [local_brain.py:322-328](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L322-L328) doesn't filter `find_ref` to editable/value-bearing elements and doesn't accept a direct `@ref`.
+13. **`vl_brain.py` gaps**:
+    - [vl_brain.py:72](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L72) calls private `self.mcp._request(...)` directly, bypassing `Driver.call()` transcript logging and latency tracking.
+    - [vl_brain.py:219-223](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L219-L223) leaves `type` unimplemented (`"type_bare unsupported in vl_brain v1"`), failing text tasks by design.
+    - [vl_brain.py:229](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L229) omits final `grade()` when `cap` is reached (unlike `local_brain.py:486-489`).
+    - [vl_brain.py:50-61](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L50-L61) duplicates [Grounder.swift:309-324](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Grounder.swift#L309-L324) `unpadCanvas` with float vs integer rounding drift.
+    - [local_brain.py:245](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L245) does not increment `self.judge_calls` on the text-only retry.
+
+---
+
+## 2. MISSED PRIMITIVES (Ranked by Value)
+
+`Tools.swift` registers **34 tools**. `local_brain.py` calls only **8** (`state`, `judge`, `find`, `click`, `type`, `press`, `set_value`, `open`, `wait` — 9 if counting `wait`). `vl_brain.py` adds `look`.
+
+### (a) Unused primitives ranked by value
+
+| Rank | Tool | Why it matters for the driver / router |
+|---|---|---|
+| **1 (High)** | `window` (`focus`, `restore`, `minimize`, `maximize`, `move`, `resize`) | Directly replaces the hand-rolled `osascript` frontmost hacks in `local_brain.py:295`, `local_brain.py:600`, and `vl_brain.py:158,214` (with `APPLEDIVE_HEADED=1`), plus enables deterministic window recovery/positioning. |
+| **2 (High)** | `inspect` | Cheap single-property AX read (`value`, `text`, `title`, `focused`, `enabled`, `visible`) without taking a full screenshot + OCR + tree dump. Ideal for deterministic grading, checking Calculator display / TextEdit value, and verifying focus before typing. |
+| **3 (High)** | `ocr` (`query`) | Deterministic text verification with bounding boxes and substring filtering (`query="408"`), without running an AX snapshot. Better than `state_raw()` for text-only grading and perceptual verification. |
+| **4 (High)** | `status` | Preflight health check for `agent-desktop`, `fm`, `grounder`, and `d1-2B` (`APPLEDIVE_D1_URL`) + policy mode. Should run at `Driver.__init__` so dead backends fail fast instead of silently returning `0.000`. |
+| **5 (High)** | `focus` | Sets keyboard focus on an AX ref without clicking — directly fixes `vl_brain.py`'s `type_bare` problem and stabilizes `press`/`type` in `local_brain.py`. |
+| **6 (Medium)** | `surfaces` | Detects open sheets, alerts, popovers, and menus that block actions or explain why the app isn't responding — key signal for stuck detection and recovery (`escape`). |
+| **7 (Medium)** | `windows` | Lists all open windows for an app (ids, titles, focus, visibility). Fixes the multi-window `AMBIGUOUS_TARGET` problem cleanly instead of `self._opened` guesswork ([local_brain.py:336-341](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L336-L341)). |
+| **8 (Medium)** | `quit` | Clean teardown between benchmark tasks (replaces `pkill -f NoAXApp` and prevents stale Calculator/TextEdit windows across runs). |
+| **9 (Medium)** | `clipboard` (`get`/`set`/`clear`) | Fast, reliable alternative to `type` for long text or `vl_brain.py` (`clipboard(set)` + `press("cmd+v")`), and a deterministic way to read selected text. |
+| **10 (Medium)** | `locate` | Dry-run AX→OCR→VLM resolution without clicking. Useful for pre-checking whether a target exists or getting near-miss hints before committing to a click or escalating. |
+| **11 (Medium)** | `decide` | On-device Apple Foundation Models (`fm`) VQA. Free local tie-breaker / second opinion when `d1` is uncertain or when open-ended visual reading is needed ("what number is shown?"). |
+| **12 (Low–Med)** | `scroll`, `scroll_to`, `select`, `toggle`, `set_expanded`, `right_click`, `drag` | Not needed for T1–T5, but required as soon as benchmarks expand to Settings, Safari, Finder, or lists/forms. |
+| **13 (Low)** | `apps`, `displays`, `policy`, `notifications`, `system_surface`, `snapshot`, `look` | `apps` (check if running before `open`), `policy` (preflight consent check), `displays` (multi-monitor coord mapping), `notifications`/`system_surface` (system-UI tasks). |
+
+### (b) Hand-rolled logic replacing existing primitives
+
+1. **Window focusing via `osascript`** ([local_brain.py:295-299, 600-604](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L295-L299), [vl_brain.py:157-163, 212-218](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L157-L163)) → use `window(action="focus", app=...)` (with `APPLEDIVE_HEADED=1`).
+2. **Manual `time.sleep(1.5)` / `time.sleep(0.5)`** in task setups ([local_brain.py:555, 563, 591, 594, 605](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L555)) → use `wait(window=...)`, `wait(event="app-launched")`, or `wait(screen=True)`.
+3. **Manual `self._opened` idempotency set** ([local_brain.py:182, 336-341](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L336-L341)) → check `windows` or `apps(app=...)` before calling `open`.
+4. **Manual `repeat` counter** ([local_brain.py:451](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L451)) → `appledive`'s `Journal.shared` ([Tools.swift:62-66](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L62-L66)) + `Change.report()` (`verify: no visible change`) + `StateMemory` (`screen: UNCHANGED`) already emit these signals on every tool response; `local_brain.py` logs them as text and never parses them.
+5. **Manual `unpad_canvas()`** in [vl_brain.py:50-61](file:///Users/shlomokabareti/Projects/appledive/benchmarks/vl_brain.py#L50-L61) → duplicates [Grounder.swift:309-324](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Grounder.swift#L309-L324).
+6. **`pkill -f NoAXApp`** ([local_brain.py:590](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L590)) → `quit(app="NoAXApp", force=True)`.
+
+### (c) Under-used parameters on primitives already called
+
+- `type`: `submit=True` is never exposed/passed — T2 explicitly asks to `"type ... and press Return"`, forcing an extra brain step + tool call.
+- `wait`: only `ms` is ever passed; `screen=True`, `screenTimeout`, `text`, `element`, `window`, `surface`, `event`, `predicate`, `value` are unused.
+- `click`: `double`, `button`, `maxSide` never exposed to the brain.
+- `judge`: `maxSide`, `abstainBelow`, `scoreReadout` never passed; only 2 questions batched when `systemone` scores N questions in one forward pass at near-zero marginal cost.
+- `find`: `role`, `name`, `value`, `description`, `exact` mostly unused (`find_matches` only passes `text` or `role`, never both or `exact=True`).
+- `open`: `url` and `arguments` never exposed.
+
+---
+
+## 3. JUDGE WIRING REVIEW
+
+- **Routing through MCP `judge`**: Architecturally **correct**. It eliminates the duplicate HTTP client, reuses `Capture.screenshot` + `APPLEDIVE_D1_URL`, and lands every judge call in the MCP audit/transcript stream. The migration from `"state": {"context": state}` to `"state": state` is also cleaner (`SystemOnePrompt.stateBlock` handles `.string` natively at [SystemOnePrompt.swift:97](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOnePrompt.swift#L97)).
+- **`noul` `criteria` support**: Confirmed **supported** in [SystemOnePrompt.swift:62-68](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOnePrompt.swift#L62-L68) and rendered at [SystemOnePrompt.swift:145-150](file:///Users/shlomokabareti/Projects/coreai-models/swift/Sources/Tools/systemone-runner/SystemOnePrompt.swift#L145-L150) as `\nYes: <true>\nNo: <false>`. Note: always supply **both** `"true"` and `"false"`, or `SystemOnePrompt` literally emits `No: None`.
+- **Answer parsing (`local_brain.py:249-253`)**: Splitting on the first `\n` matches `Tools.swift:1224-1225` (`"decision: ...\n" + jsonText(...)`), **only** when the call succeeds. If `res["isError"]` is true, `text` is a plain error string, `json.loads` fails, and `judge_ask()` silently returns `{}` → `0.000`. It must check `res.get("isError")` and `"error" in parsed` explicitly.
+- **Fallback bug**: As noted in Bug #3, checking `"screenshot failed" in text` misses HTTP 400 vision/context errors from `systemone-runner`. Fix both sides:
+  1. In `Tools.swift:1214`, check `(resp as? HTTPURLResponse)?.statusCode == 200` and return `fail(...)` on non-200.
+  2. In `local_brain.py:242`, fall back to text-only whenever `res.get("isError")` and `args.get("app")` is set (and log the degraded mode).
+- **Tool description doc bug**: Remove `multiple: true`, `number`, `box`, `boxes` from [Tools.swift:1160-1162](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1160-L1162) until `SystemOnePrompt.swift` serves them.
+- **Stale/duplicate capture**: Calling `state` then `judge(app=app)` takes 2 screenshots of the same frame back-to-back. Either pass a cached screenshot/frame id or let `state` optionally run `judge` (or skip `state` screenshot when only AX is needed).
+
+---
+
+## 4. QUESTION-STRATEGY RECOMMENDATION
+
+The measured result is clear: **d1-2B is a strong perceptual verifier (0.98 vs 0.13) and a weak abstract goal-reasoner (0.06 even when `CORRECT` is on screen).** Meanwhile, `local_brain.py:218-228` still asks a semi-abstract question (`"Does the observed state — text and screenshot — show confirmation that the task's requested result was achieved?"`) without naming the concrete perceptual observable.
+
+### Recommended 3-part strategy
+
+1. **Generate task-specific perceptual `noul` predicates once at task start (not per-step):**
+   - Before step 1 (either derived from task spec or generated in 1 call by the orchestrator/planner), compile the goal into **1–3 concrete, observable `noul` checks** that ask strictly about what is visibly on screen:
+     - **Calculator (`T1`, `T4`)**: *"Does the Calculator display currently show the number `408`?"* (`true`: "408 is shown as the main result on the calculator display", `false`: "a different number, an expression, or 0 is shown").
+     - **TextEdit (`T2`, `T3`)**: Batch two `noul` questions in the **same** forward pass:
+       - `has_target`: *"Does the document text contain the exact phrase 'final version'?"*
+       - `no_old_text`: *"Is the phrase 'quick brown fox' still visible in the document?"* (done = `has_target >= 0.7 and no_old_text <= 0.3`).
+     - **Visual confirmation (`T5`)**: *"Does the window title or content show 'CORRECT'?"*
+   - Note how directly this mirrors `grade()` in [local_brain.py:566-610](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L566-L610): every `grade()` function is already a boolean predicate over visible text/title/state. For benchmarks, attach an explicit `verify_questions` spec alongside `grade`; for open-ended user tasks, have the planner emit 1–3 concrete perceptual checks upfront (and use `noul` conjunction rather than one abstract `done` question, since `systemone` packs multiple `noul`s into one forward pass at ~0 extra latency).
+
+2. **Use `state` / `ocr` / `inspect` for deterministic checks; reserve `d1` for visual/semantic ambiguity:**
+   - Don't pay a vision forward pass to ask d1 if `"408"` is in OCR text when `ocr(query="408")` is deterministic. Use `d1` when the check requires visual grounding/layout judgment ("is the green square selected?", "is the modal dismissed?", "is the chart rendered?").
+
+3. **Do NOT ask `d1` a stateless `stuck` question on a single screenshot:**
+   - `d1` only sees the current frame (`obs_raw` + current screenshot) — it has no action history! Asking it *"Has the agent already attempted actions and failed repeatedly?"* ([local_brain.py:230-234](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L230-L234)) asks a single-frame model about a multi-step trajectory.
+   - Instead: pass a compact 3-line action+verify history in `state` if you ask `d1` about progress, OR (better) compute stuckness deterministically from `appledive`'s existing `verify: no visible change`, `screen: UNCHANGED`, `repeat: identical action ×3`, and tool error streaks, using `d1` only for *"Is an unexpected error dialog, permission prompt, or blocking overlay visible?"* (a true single-frame perceptual question).
+
+---
+
+## 5. `vl_brain.py` REVIEW
+
+- **Is switching to native `tool_calls` worth it?**
+  - **Only if you keep `vl_brain.py` as a benchmark baseline**, and even then it's a low-priority cleanup: switching from regex-scraped JSON (`vl_brain.py:137-146`) to `tools` removes the brittle regex and `reasoning_content` fallback, and matches `local_brain.py`'s `Brain.act` structure.
+  - **However, do not invest in turning `vl_brain.py` into the orchestrator.**
+- **Done-detection is a category error:**
+  - `LFM3-VL-2B-ComputerUse` is post-trained as a **single-step pixel grounder** (`screenshot + target → (x, y)`), not a multi-turn state-tracking planner. Asking it to track multi-step progress, decide when to stop, and emit `done` conflates two distinct roles.
+  - The right architecture is already the one `appledive` implements: keep `LFM3-VL-2B-ComputerUse` behind `Locate.viaModel` / `Grounder` as a **stateless grounding tool** (called only when AX and OCR miss), while a text/reasoning brain orchestrates and `d1`/deterministic checks verify completion.
+
+---
+
+## 6. ESCALATION PATH AUDIT
+
+### What exists today
+- **Judge `stuck` threshold**: `step >= 3 and stuck_p >= 0.6` ([local_brain.py:412](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L412)).
+- **Brain self-report**: `stuck` tool call ([local_brain.py:456-459](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L456-L459)).
+- **Parse-fail escalation**: 1-step thinking-on retry (`effort=None, max_tokens=1200`, [local_brain.py:434-443](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L434-L443)), then `escalated_parse` after 3 consecutive failures ([local_brain.py:463-465](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L463-L465)).
+- **Repeat-call escalation**: `repeat >= 3` identical tool calls ([local_brain.py:477-481](file:///Users/shlomokabareti/Projects/appledive/benchmarks/local_brain.py#L477-L481)).
+
+### What is missing for a real local → cloud router
+1. **No actual cloud handoff / state packet**: Every escalation just sets `result["end"] = "escalated_*"` and `break`s. Missing: a structured handoff payload (goal, compressed trajectory, last screenshot, AX/OCR state, failure reason, and `surfaces` list) to pass to a cloud agent.
+2. **Zero use of `appledive`'s built-in no-progress signals**: `verify: no visible change`, `screen: UNCHANGED`, `repeat: identical action ×3` (from `Journal.shared`), and `could not locate` near-miss hints are completely ignored by the escalation logic. Two consecutive `verify: no visible change` + unchanged screen is a much cleaner, zero-latency stuck trigger than asking stateless `d1`.
+3. **No oscillation / cycle detection**: `A → B → A → B` loops run until `cap=15`. Track a rolling window of `(action_sig, screen_changed)` pairs.
+4. **No mid-tier local recovery before cloud**: There is no escalation ladder (`1.7B effort=none` → `1.7B effort=medium/thinking` → `locate(model=True)` / `decide` → `cloud`). Also, when `1.7B` invents an AX name (`"Number1"` instead of `"1"`), `Locate.viaAX` returns `near misses: closest AX match: ...` — feeding those hints cleanly back or escalating only the grounding call avoids escalating the whole task.
+5. **No risk/policy escalation**: High-risk actions (`Policy.dangerousCombos`, `quit(force=True)`, `clipboard(set)`, `readonlyApps`) have no "ask cloud / ask user" branch; they just fail as tool errors.
+6. **Silent judge failure bypasses escalation**: If `d1` is down or returns HTTP 400 (Bug #3), `stuck_p` is `0.000` forever instead of flagging degraded verification.
+
+---
+
+## 7. "DO NOT INVENT, USE EXISTING" LIST
+
+| Instead of hand-rolling… | Use existing… |
+|---|---|
+| `osascript` `set frontmost` | `window(action="focus", app=...)` ([Tools.swift:1437](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1437)) |
+| `time.sleep(...)` after launch/click | `wait(window=...)`, `wait(event=...)`, `wait(screen=True)` ([Tools.swift:982](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L982)) |
+| `self._opened` window tracking | `windows` / `apps(app=...)` ([Tools.swift:408, 1273](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L408)) |
+| `pkill -f ...` cleanup | `quit(app=..., force=True)` ([Tools.swift:1576](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1576)) |
+| `type` + separate `press("return")` | `type(ref=..., text=..., submit=True, app=...)` ([Tools.swift:824](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L824)) |
+| Full `state_raw()` to read one value | `inspect(ref=..., property="value")` or `ocr(app=..., query=...)` ([Tools.swift:1232, 678](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1232)) |
+| Custom `repeat` / stuck counters only | Parse `verify: no visible change`, `screen: UNCHANGED`, and `repeat: identical action ×N` already emitted by `Change`, `StateMemory`, and `Journal` ([Tools.swift:56-66, 118](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L56-L66)) |
+| Custom `unpad_canvas()` + `look` grounding loop | `click(app=..., target=..., model=True)` or `locate(app=..., target=..., model=True)` ([Tools.swift:638, 715](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L638)) |
+| Custom health probes / silent timeouts | `status` at session start ([Tools.swift:373](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L373)) |
+| `type_bare` workaround in `vl_brain.py` | `focus(ref=...)` + `type` or `clipboard(action="set")` + `press(combo="cmd+v")` ([Tools.swift:1420, 1520](file:///Users/shlomokabareti/Projects/appledive/Sources/appledive/Tools.swift#L1420)) |

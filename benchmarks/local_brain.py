@@ -628,13 +628,63 @@ def _grade_calc_1000(d, app):
     return ok, f"display shows 1000: {ok}"
 
 
+def setup_finder(d):
+    """Finder at Home — task is to reach Downloads via the sidebar."""
+    subprocess.run(["open", os.path.expanduser("~")], capture_output=True)
+    time.sleep(1.5)
+
+
+def grade_finder_downloads(d, app):
+    out = subprocess.run(
+        ["osascript", "-e",
+         'tell application "Finder" to get name of front window'],
+        capture_output=True, text=True, timeout=10)
+    title = out.stdout.strip()
+    ok = "downloads" in title.lower()
+    return ok, f"Finder front window: {title!r}"
+
+
+def setup_safari(d):
+    """Safari open; baseline tab count recorded for the grade delta."""
+    subprocess.run(["open", "-a", "Safari"], capture_output=True)
+    time.sleep(2.0)
+    out = subprocess.run(
+        ["osascript", "-e",
+         'tell application "Safari" to count tabs of front window'],
+        capture_output=True, text=True, timeout=10)
+    try:
+        n = int(out.stdout.strip())
+    except ValueError:
+        n = 0
+    with open("/tmp/bench_w3_baseline.txt", "w") as f:
+        f.write(str(n))
+
+
+def grade_safari_newtab(d, app):
+    out = subprocess.run(
+        ["osascript", "-e",
+         'tell application "Safari" to count tabs of front window'],
+        capture_output=True, text=True, timeout=10)
+    try:
+        n = int(out.stdout.strip())
+    except ValueError:
+        n = 0
+    try:
+        base = int(open("/tmp/bench_w3_baseline.txt").read().strip())
+    except OSError:
+        base = 0
+    ok = n > base
+    return ok, f"tabs {base} -> {n}"
+
+
 def setup_noax(d):
     """Native no-AX app: one NSWindow + custom NSView drawing four colored
     shapes as raw pixels — AX exposes only the window, OCR sees no text.
     Only the VLM path can ground. Correct click sets title NOAX:CORRECT."""
     subprocess.run(["pkill", "-f", "NoAXApp"], capture_output=True)
     time.sleep(0.5)
-    subprocess.Popen(["/tmp/noax/NoAXApp", "green_square"],
+    subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "noax", "NoAXApp"), "green_square"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.5)
     # Pixel clicks are CGEventPostToPid — AppKit only delivers mouseDown to
@@ -661,6 +711,9 @@ JUDGE_QUESTIONS = {
           "show 'the quick brown fox'?",
     "T4": "Does the Calculator window show the number 1000 on its display?",
     "T5": "Does the NoAX app window show the word CORRECT?",
+    "W1": "Does the Calculator window show the number 42 on its display?",
+    "W2": "Does the frontmost Finder window show the Downloads folder?",
+    "W3": "Does the Safari window show more than one tab?",
 }
 
 
@@ -685,6 +738,15 @@ TASKS = {
            "before finishing.", "Calculator", setup_calc, _grade_calc_1000),
     "T5": ("T5", "In the NoAX app window, click the green square.",
            "NoAXApp", setup_noax, grade_noax),
+    # Real-app workflows: dense macOS chrome, no synthetic fixtures.
+    "W1": ("W1", "In Calculator, compute 15 + 27 and leave the result "
+           "displayed.", "Calculator", setup_calc,
+           lambda d, a: ("42" in d.state_raw("Calculator"),
+                         "display shows 42")),
+    "W2": ("W2", "In Finder, open your Downloads folder.",
+           "Finder", setup_finder, grade_finder_downloads),
+    "W3": ("W3", "In Safari, open a new tab.",
+           "Safari", setup_safari, grade_safari_newtab),
 }
 
 

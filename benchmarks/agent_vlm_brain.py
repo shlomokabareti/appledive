@@ -17,6 +17,7 @@ Usage:
 """
 import argparse
 import ast
+import base64
 import json
 import os
 import re
@@ -29,7 +30,7 @@ from loop_driver import MCP, DEFAULT_BIN  # noqa: E402
 from local_brain import (Driver, TASKS, JUDGE_URLS,  # noqa: E402
                          _prob, DONE_THRESHOLD, STUCK_THRESHOLD,
                          JUDGE_QUESTIONS)
-from vl_brain import VLScreenshot  # noqa: E402
+from vl_brain import VLScreenshot, unpad_canvas  # noqa: E402
 
 VLM_DEFAULT = "http://127.0.0.1:8791"
 VLM_MODEL = "mlx-community/ShowUI-2B-bf16-4bit"
@@ -80,7 +81,6 @@ class ShowUIBrain:
             f"- {h['action']} -> {h['result'][:100]}" for h in history[-4:])
         prompt = (f"Task: {goal}\n\n"
                   + (f"Action history:\n{hist}\n\n" if hist else ""))
-        import base64
         img_b64 = base64.b64encode(shot["png"]).decode()
         body = {
             "model": VLM_MODEL,
@@ -117,7 +117,113 @@ class ShowUIBrain:
                 act = {"action": "parse_fail", "raw": text[:200]}
         if not isinstance(act, dict):
             act = {"action": "parse_fail", "raw": str(act)[:200]}
-        return act, dt
+        return self._norm(act), dt
+
+    @staticmethod
+    def _norm(act):
+        """ShowUI dict -> canonical action. Position is already 0-1 image
+        fraction; fx/fy carry it through to the shared exec path."""
+        a = str(act.get("action") or "").upper()
+        pos = act.get("position")
+        fx = fy = None
+        if (isinstance(pos, list) and pos
+                and isinstance(pos[0], (int, float))):
+            fx, fy = float(pos[0]), float(pos[1])
+        if a == "CLICK" and fx is not None:
+            return {"kind": "click", "fx": fx, "fy": fy}
+        if a == "ENTER":
+            return {"kind": "key", "key": "return"}
+        if a == "ANSWER":
+            return {"kind": "done", "reason": str(act.get("value"))[:120]}
+        if a in ("PARSE_FAIL", "ERROR"):
+            return {"kind": "error",
+                    "reason": str(act.get("raw") or act.get("reason", ""))[:160]}
+        return {"kind": "unsupported",
+                "reason": f"{a} pos={pos} value={act.get('value')}"[:160]}
+
+
+class LFM3VLActor:
+    """LFM3-VL-2B-ComputerUse as whole-loop actor — same canonical action
+    contract as ShowUIBrain so run_task treats both identically."""
+
+    VL_MODEL = "lfm3_vl_coreai"
+
+    INSTRUCTIONS = (
+        "You are a GUI agent controlling a macOS application. Each turn you get "
+        "a screenshot of the target window and the task goal.\n"
+        "Reply with ONLY a JSON object, one action per turn:\n"
+        '{"action":"click","x":<0-1000>,"y":<0-1000>} — click at coords\n'
+        '{"action":"key","key":"<key>"} — press a key (return, escape, tab, '
+        'delete, arrows, cmd+t style combos)\n'
+        '{"action":"type","text":"<string>"} — type text into the focused field\n'
+        '{"action":"done","reason":"<why>"} — task complete\n'
+        "Coordinates are 0-1000 normalized over the image. Do not explain."
+    )
+
+    def __init__(self, base):
+        self.url = base.rstrip("/") + "/v1/chat/completions"
+        self.calls = 0
+        self.tokens = 0
+        self.latency = 0.0
+
+    def act(self, goal, shot, history):
+        hist = "\n".join(
+            f"- {h['action']} -> {h['result'][:120]}" for h in history[-4:])
+        prompt = (f"Task: {goal}\n\n{self.INSTRUCTIONS}\n\n"
+                  + (f"Recent actions:\n{hist}\n\n" if hist else "")
+                  + "Next action:")
+        img_b64 = base64.b64encode(shot["png"]).decode()
+        body = {
+            "model": self.VL_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64," + img_b64}}]}],
+            "max_tokens": 900, "temperature": 0, "stream": False,
+            "reasoning_effort": "low",
+        }
+        req = urllib.request.Request(
+            self.url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                r = json.loads(resp.read())
+        except Exception as e:
+            return {"kind": "error", "reason": str(e)[:160]}, time.time() - t0
+        dt = time.time() - t0
+        self.calls += 1
+        self.latency += dt
+        self.tokens += r.get("usage", {}).get("completion_tokens", 0)
+        msg = r["choices"][0]["message"]
+        text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        m = re.search(r"\{[^{}]*\"action\"[^{}]*\}", text, re.S)
+        if m:
+            text = m.group(0)
+        try:
+            act = json.loads(text)
+        except json.JSONDecodeError:
+            return {"kind": "error", "reason": f"parse: {text[:140]}"}, dt
+        return self._norm(act, shot), dt
+
+    @staticmethod
+    def _norm(act, shot):
+        a = str(act.get("action") or "").lower()
+        if a == "click":
+            # 0-1000 over the padded-1024 canvas -> image fraction
+            px, py = unpad_canvas(float(act.get("x", 500)),
+                                  float(act.get("y", 500)),
+                                  shot["img_w"], shot["img_h"])
+            return {"kind": "click",
+                    "fx": px / shot["img_w"], "fy": py / shot["img_h"]}
+        if a == "key":
+            return {"kind": "key", "key": str(act.get("key", "return"))}
+        if a == "done":
+            return {"kind": "done", "reason": str(act.get("reason", ""))[:120]}
+        if a == "type":
+            return {"kind": "unsupported",
+                    "reason": f"type {str(act.get('text'))[:60]}"}
+        return {"kind": "unsupported", "reason": f"{a}: {str(act)[:120]}"}
 
 
 def run_task(driver, shots, vlm, task, cap):
@@ -156,30 +262,26 @@ def run_task(driver, shots, vlm, task, cap):
                             "result": "no image"})
             continue
         act, vdt = vlm.act(goal, shot, history)
-        driver.note(f"step {step}: vlm {json.dumps(act)[:140]} ({vdt:.1f}s)")
+        driver.note(f"step {step}: actor {json.dumps(act)[:140]} ({vdt:.1f}s)")
         tool, targs, outcome = "skipped", {}, ""
-        a = str(act.get("action") or "").upper()
-        pos = act.get("position")
-        if pos and isinstance(pos, list) and pos and isinstance(pos[0], (int, float)):
-            # normalized 0-1 over image -> window-relative points
-            wx = round(float(pos[0]) * shot["win_w"], 1)
-            wy = round(float(pos[1]) * shot["win_h"], 1)
-        else:
-            wx = wy = None
-        if a == "CLICK" and wx is not None:
+        kind = act.get("kind")
+        if kind == "click":
+            # image fraction -> window-relative points
+            wx = round(float(act["fx"]) * shot["win_w"], 1)
+            wy = round(float(act["fy"]) * shot["win_h"], 1)
             tool, targs = "click", {"app": app, "x": wx, "y": wy}
-        elif a == "ENTER":
+        elif kind == "key":
             Driver._activate(app)
-            tool, targs = "press", {"combo": "return", "app": app}
-        elif a == "ANSWER":
+            tool, targs = "press", {"combo": act["key"], "app": app}
+        elif kind == "done":
             ok, note = grade(driver, app)
-            result.update(success=bool(ok), end="vlm_done",
-                          grade=note, reason=str(act.get("value"))[:120])
+            result.update(success=bool(ok), end="actor_done",
+                          grade=note, reason=act.get("reason", ""))
             break
-        elif a in ("PARSE_FAIL", "ERROR"):
-            outcome = f"vlm {a}: {act.get('raw') or act.get('reason','')}"
+        elif kind == "error":
+            outcome = f"actor error: {act.get('reason','')}"
         else:
-            outcome = f"unmapped action {a!r} pos={pos}"
+            outcome = f"unsupported: {act.get('reason','')}"
         if tool != "skipped":
             if tool == "click":
                 Driver._activate(app)
@@ -207,7 +309,12 @@ def main():
     ap.add_argument("--task", action="append", choices=sorted(TASKS))
     ap.add_argument("--transcript",
                     default="benchmarks/transcripts/agent_vlm.jsonl")
-    ap.add_argument("--vlm", default=VLM_DEFAULT)
+    ap.add_argument("--actor", choices=["showui", "computeruse"],
+                    default="showui")
+    ap.add_argument("--vlm", default=VLM_DEFAULT,
+                    help="ShowUI server (mlx_vlm)")
+    ap.add_argument("--vl", default="http://127.0.0.1:8790",
+                    help="LFM3-VL server (llm-server)")
     ap.add_argument("--judge", choices=sorted(JUDGE_URLS), default="native")
     ap.add_argument("--cap", type=int, default=15)
     ap.add_argument("--bin", default=DEFAULT_BIN)
@@ -216,9 +323,10 @@ def main():
     ids = args.task or sorted(TASKS)
     d = Driver(args.transcript, VLM_DEFAULT, args.judge, args.cap, args.bin)
     # Driver wants a brain_base for Brain(); point it at the VLM server —
-    # unused since run_task drives vlm.act directly, but keeps Driver happy.
+    # unused since run_task drives actor.act directly, but keeps Driver happy.
     shots = VLScreenshot(d.mcp)
-    vlm = ShowUIBrain(args.vlm)
+    vlm = (ShowUIBrain(args.vlm) if args.actor == "showui"
+           else LFM3VLActor(args.vl))
     results = []
     try:
         for tid in ids:
@@ -226,11 +334,11 @@ def main():
     finally:
         d.close()
 
-    print("\n===== RESULTS =====")
+    print(f"\n===== RESULTS ({args.actor}) =====")
     for r in results:
         print(f"{r['task']}: {'PASS' if r['success'] else 'FAIL'} "
               f"end={r['end']} steps={r['steps']} "
-              f"vlm_tok={vlm.tokens} judge_calls={d.judge_calls} "
+              f"tok={vlm.tokens} judge_calls={d.judge_calls} "
               f"escalations={r['escalations']}")
     npass = sum(1 for r in results if r["success"])
     print(f"score: {npass}/{len(results)}")
