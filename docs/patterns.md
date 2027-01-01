@@ -117,7 +117,7 @@ free on macOS:
 | Kill switch | global Esc monitor | Skyfall double-Esc, BlueSki F8/F9/F10 carbon hotkeys |
 | STT (future voice) | `SFSpeechRecognizer` on-device; **SpeechAnalyzer/SpeechTranscriber** (macOS 26, the modern API — Parakeet-class on-device); `AVSpeechSynthesizer` TTS | Skyline's Parakeet+Silero+SmartTurn stack is the reference if we outgrow Apple APIs |
 | Window/display geometry | `NSScreen`, `CGWindowList`, `SCShareableContent`, `list-displays` scale factors | already in use via agent-desktop |
-| Batch actions | agent-desktop `batch` (bounded JSON command batch) | unwrapped — check semantics before use |
+| Batch actions | agent-desktop `batch` (bounded JSON command batch) | **wrapped** — `batch` tool, per-entry policy + audit |
 
 ## agent-desktop surface audit — what we don't wrap yet
 
@@ -135,7 +135,7 @@ appledive wraps ~20 of agent-desktop's commands. Unwrapped gems:
   `notification-action` — a whole surface we don't expose
 - Clipboard: `clipboard-get/set/clear`
 - `list-displays` with scale factors — multi-monitor correctness
-- `batch` — bounded sequential JSON command batch
+- ~~`batch`~~ — wrapped (per-entry policy: read-only whitelist, app resolution via `app`/`window_id`/`@ref`, whole-batch rejection on denial)
 - `cursor-overlay`, `session`, `trace` — observability
 - `mcp` — agent-desktop is itself an MCP server over stdio (alternate
   integration path; we wrap the CLI instead — revisit if the CLI surface
@@ -340,8 +340,8 @@ xclip clipboard hop. Stop reasons are explicit: `step_limit`,
      finished/infeasible/needs_user maps to our grade outcomes; the W-task
      driver should record stop reasons the same way.
   3. Multi-action plans per turn — one model turn → N ops. agent-desktop
-     `batch` is the unwrapped primitive; worth wiring before the cloud
-     driver so agy can emit plans instead of N round-trips.
+     `batch` is now wrapped (`batch` tool) so agy can emit plans instead
+     of N round-trips.
   4. `verify_before_finish` — reserve the final step for a done-check
      against fresh `state`, not the plan's say-so. Our W2 judge
      false-positive is exactly the failure this prevents.

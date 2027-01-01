@@ -182,6 +182,7 @@ the agent tokens instead of RAM.
 | `quit` | Graceful app quit; `force=true` terminates (destructive) |
 | `system_surface` | Open a shell surface (macOS: `notification-center`) |
 | `open` | Launch app (no activate), URL (`open -g`), or file path |
+| `batch` | Sequential non-atomic batch of agent-desktop commands (`{command, args}` pairs, snake_case args, max 64) — one call, many actions. Read-only commands pass free; mutating entries are policy-checked per resolved app (`app`/`window_id`/`@ref`s) and the whole batch is rejected up front if any entry is denied |
 | `policy` | Show effective consent policy, per-app mode |
 
 **Verification** — every mutating tool on an app window is automatically

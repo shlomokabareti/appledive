@@ -26,6 +26,42 @@ benchmarks/, brains, and all optional legs still work when
 W-task suite with agy as the driver (same grading) to get the A/B against
 the local actors.
 
+### Follow-up: `batch` tool + background-input validation (same day)
+
+Primitive audit against agent-desktop's native surface cut the planned
+additions to exactly one: `batch` — a thin pass-through to
+`agent-desktop batch` (sequential, non-atomic, 64-entry cap, shared
+`appledive` session so refs resolve). appledive adds what agent-desktop
+can't: per-entry policy (read-only whitelist passes free; mutating
+entries resolve apps via `app`/`window_id`/`@ref`s and each must satisfy
+act mode — whole batch rejected up front if any entry is denied),
+dangerous-combo check on `press` entries, audit+journal, and
+snapshot→app recording for refs minted inside the batch.
+
+Empirically validated on real background apps (Calculator + Safari,
+frontmost stayed Rex throughout):
+
+- `mouse-click --window-id --window-xy` on a NON-focused window: **works** —
+  agent-desktop hit-tests the point to an AX element and delivers AXPress.
+  Calculator digits and a Safari GitHub "Quick search" dialog both opened
+  and dismissed with zero focus theft. Caveat: resolution is semantic —
+  non-AX pixel targets (canvas/custom-drawn) are untested and may fall back
+  to physical delivery.
+- `press <combo> --app <App>` on background: **works** via
+  CGEventPostToPid (Calculator accepted digits unfocused).
+- `press <combo> --window-id` on background: **fails closed** — "window
+  does not hold keyboard focus; no key was sent".
+- `press escape --app Safari` reached the process but the page-level
+  keydown did NOT fire (window not key) — DOM handlers in web content may
+  not see backgrounded keys. AX paths (`click` ref, `type`, `set_value`)
+  are unaffected. Clipboard-set + press cmd+v remains the fallback for
+  non-AX text fields.
+
+Deleted from the plan as unproven need: stall signal (cloud agent reads
+verify:/UNCHANGED lines itself), image-space click coords (`look` already
+returns scale), check/uncheck (`toggle` already takes idempotent
+`state=on/off`), coord-transform helpers.
+
 ## The one-paragraph version
 
 We're building a local-first GUI agent for macOS: small models perceive, decide,

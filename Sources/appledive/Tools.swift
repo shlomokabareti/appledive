@@ -29,6 +29,77 @@ private let screenVerifiedTools: Set<String> = [
     "window.focus", "window.restore", "quit",
 ]
 
+/// agent-desktop commands that never change UI/app state — inside `batch`
+/// these pass policy for free; everything else is treated as a mutation and
+/// checked per resolved app before the batch runs.
+private let batchReadOnlyCommands: Set<String> = [
+    "snapshot", "find", "get", "is", "screenshot",
+    "list-windows", "list-displays", "list-apps", "list-surfaces",
+    "list-notifications", "clipboard-get", "wait",
+    "status", "permissions", "version", "skills",
+]
+
+/// Minimal JSON value for pass-through args (batch entries re-serialize
+/// verbatim to agent-desktop).
+private enum AnyJSON: Decodable, Sendable {
+    case string(String)
+    case int(Int)
+    case number(Double)
+    case bool(Bool)
+    case array([AnyJSON])
+    case object([String: AnyJSON])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null; return }
+        if let b = try? c.decode(Bool.self) { self = .bool(b); return }
+        if let i = try? c.decode(Int.self) { self = .int(i); return }
+        if let n = try? c.decode(Double.self) { self = .number(n); return }
+        if let s = try? c.decode(String.self) { self = .string(s); return }
+        if let a = try? c.decode([AnyJSON].self) { self = .array(a); return }
+        self = .object(try c.decode([String: AnyJSON].self))
+    }
+
+    var any: Any {
+        switch self {
+        case .string(let s): return s
+        case .int(let i): return i
+        case .number(let n): return n
+        case .bool(let b): return b
+        case .array(let a): return a.map(\.any)
+        case .object(let o): return o.mapValues(\.any)
+        case .null: return NSNull()
+        }
+    }
+}
+
+/// Collect `@<snapshot>:eN` ref strings anywhere inside a batch entry's args.
+private func batchRefs(_ value: AnyJSON, into refs: inout Set<String>) {
+    switch value {
+    case .string(let s):
+        if s.hasPrefix("@"), s.contains(":") { refs.insert(s) }
+    case .array(let a):
+        for v in a { batchRefs(v, into: &refs) }
+    case .object(let o):
+        for v in o.values { batchRefs(v, into: &refs) }
+    case .int, .number, .bool, .null: break
+    }
+}
+
+/// window_id → app_name map for policy checks on batch entries.
+private func batchWindowApps() async -> [String: String] {
+    guard let wins = try? await Desktop.data(["list-windows"], timeout: 10)
+            as? [[String: Any]] else { return [:] }
+    var map: [String: String] = [:]
+    for w in wins {
+        if let id = w["id"] as? String, let app = w["app_name"] as? String {
+            map[id] = app
+        }
+    }
+    return map
+}
+
 /// Run a mutating tool body and append an audit record either way.
 /// Also verifies screen-changing tools (pixel diff of the target window,
 /// unless APPLEDIVE_VERIFY=0) and records every call in the action journal,
@@ -333,6 +404,18 @@ private struct QuitArgs: Decodable, Sendable {
 
 private struct SystemSurfaceArgs: Decodable, Sendable {
     var surface: String
+}
+
+private struct BatchEntry: Decodable, Sendable {
+    var command: String
+    var args: [String: AnyJSON]?
+}
+
+private struct BatchArgs: Decodable, Sendable {
+    var commands: [BatchEntry]
+    var stopOnError: Bool?
+    var timeoutMs: Int?
+    var force: Bool?
 }
 
 // MARK: - Schema helpers
@@ -1654,6 +1737,115 @@ func registerTools(on server: Server) async {
             try Policy.requireAct("system_surface", agent: agent)
             let data = try await Desktop.data(["open-system-surface", "--surface", args.surface], timeout: 20)
             return ok("opened \(args.surface)\n\(data.map(jsonText) ?? "{}")")
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "batch",
+            description: """
+            Run a bounded, sequential, non-atomic batch of agent-desktop \
+            commands in one call — the multi-action primitive: one turn emits \
+            a plan, it executes in order, all results come back together. \
+            `commands` is an array of {"command": <name>, "args": {...}} using \
+            the same argument names as the agent-desktop CLI (snake_case, e.g. \
+            {"command": "click", "args": {"ref_id": "@s1abc:e3"}}). \
+            Read-only commands (snapshot/find/get/is/list-*/wait/status/\
+            screenshot/clipboard-get/permissions/version/skills) always pass; \
+            mutating commands are policy-checked per resolved app — via `app`, \
+            `window_id`, or @refs in args — and the WHOLE batch is rejected \
+            before anything runs if any entry is denied. stopOnError defaults \
+            true. Max 64 entries.
+            """,
+            inputSchema: schema([
+                "commands": prop("array", "Array of {command, args} objects — agent-desktop commands with snake_case args"),
+                "stopOnError": prop("boolean", "Halt on first failed command (default true)"),
+                "timeoutMs": prop("integer", "Whole-batch wall-clock budget in ms (agent-desktop default 60000)"),
+                "force": prop("boolean", "Allow dangerous combos (e.g. cmd+q) inside press entries"),
+            ], required: ["commands"])
+        ),
+        arguments: BatchArgs.self
+    ) { args, ctx in
+        let agent = ctx.clientInfo?.name
+        let names = args.commands.map(\.command).joined(separator: ", ")
+        return try await audited("batch", app: nil, agent: agent,
+                                 detail: "\(args.commands.count) cmds: \(names)") {
+            guard !args.commands.isEmpty else {
+                return fail("batch needs at least one command")
+            }
+            guard args.commands.count <= 64 else {
+                return fail("batch is capped at 64 entries (got \(args.commands.count))")
+            }
+
+            // Policy pass — before anything executes. Read-only entries pass
+            // free; mutating entries resolve their target apps and each must
+            // independently satisfy act mode.
+            var windowApps: [String: String]? = nil
+            for entry in args.commands {
+                let cmd = entry.command
+                guard cmd != "batch" else {
+                    return fail("nested batch is not allowed")
+                }
+                guard !batchReadOnlyCommands.contains(cmd) else { continue }
+
+                var apps = Set<String>()
+                if case .string(let appName)? = entry.args?["app"] {
+                    apps.insert(appName)
+                }
+                if case .string(let wid)? = entry.args?["window_id"], !wid.isEmpty {
+                    if windowApps == nil { windowApps = await batchWindowApps() }
+                    if let appName = windowApps?[wid] { apps.insert(appName) }
+                }
+                var refs = Set<String>()
+                for v in (entry.args ?? [:]).values { batchRefs(v, into: &refs) }
+                for ref in refs {
+                    if let appName = await Policy.app(forRef: ref) {
+                        apps.insert(appName)
+                    }
+                }
+
+                if apps.isEmpty {
+                    try Policy.requireAct("batch:\(cmd)", agent: agent)
+                } else {
+                    for appName in apps {
+                        try Policy.requireAct("batch:\(cmd)", app: appName, agent: agent)
+                    }
+                }
+                if cmd == "press", case .string(let combo)? = entry.args?["combo"] {
+                    try Policy.checkCombo(combo, force: args.force ?? false)
+                }
+            }
+
+            let payload: [[String: Any]] = args.commands.map { entry in
+                ["command": entry.command,
+                 "args": (entry.args ?? [:]).mapValues(\.any)]
+            }
+            let jsonData = try JSONSerialization.data(withJSONObject: payload)
+            var cmdArgs = ["batch", String(decoding: jsonData, as: UTF8.self)]
+            if args.stopOnError != false { cmdArgs.append("--stop-on-error") }
+            if let t = args.timeoutMs { cmdArgs += ["--timeout-ms", String(t)] }
+            let spawnTimeout = TimeInterval(args.timeoutMs ?? 60_000) / 1000 + 20
+            let envelope = try await Desktop.json(cmdArgs, timeout: spawnTimeout)
+
+            // Record snapshot→app mappings minted inside the batch so refs
+            // resolve for policy in later calls (same as snapshot/find do).
+            if let results = (envelope["data"] as? [String: Any])?["results"]
+                    as? [[String: Any]] {
+                for r in results {
+                    guard let i = r["index"] as? Int, i < args.commands.count,
+                          let data = r["data"] as? [String: Any],
+                          let sid = data["snapshot_id"] as? String else { continue }
+                    var appName = data["app"] as? String
+                    if appName == nil,
+                       case .string(let s)? = args.commands[i].args?["app"] {
+                        appName = s
+                    }
+                    if let appName {
+                        await Policy.RefIndex.shared.record(snapshotId: sid, app: appName)
+                    }
+                }
+            }
+            return ok(jsonText(envelope["data"] ?? envelope))
         }
     }
 
