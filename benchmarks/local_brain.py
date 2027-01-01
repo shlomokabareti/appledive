@@ -585,9 +585,19 @@ def _prob(answers, name):
 
 # ---------------- tasks (same four as tasks_loop.md) ----------------
 
-def setup_calc(_d):
-    _d.call("open", {"app": "Calculator"})
+def setup_calc(d):
+    d.call("open", {"app": "Calculator"})
     time.sleep(1.5)
+    # Calculator persists its mode across launches — units-conversion mode
+    # ("Input Unit"/"Swap Units" AX buttons) has no normal display/keypad and
+    # makes every task impossible. Detect and reset to basic mode.
+    if "Input Unit" in d.state_raw("Calculator") or "Swap Units" in d.state_raw("Calculator"):
+        d.call("quit", {"app": "Calculator"})
+        time.sleep(1.0)
+        subprocess.run(["defaults", "delete", "com.apple.calculator"], capture_output=True)
+        time.sleep(0.5)
+        d.call("open", {"app": "Calculator"})
+        time.sleep(1.5)
 
 
 def setup_textedit(d):
