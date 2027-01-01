@@ -62,6 +62,34 @@ verify:/UNCHANGED lines itself), image-space click coords (`look` already
 returns scale), check/uncheck (`toggle` already takes idempotent
 `state=on/off`), coord-transform helpers.
 
+### Cloud W-suite result — agy 3/3 (same day)
+
+`benchmarks/cloud_brain.py` runs W1–W3 through `agy --print
+--output-format stream-json` (agy owns the loop via its appledive MCP
+connection; the driver owns setup, grading, SkyCUA-shaped JSONL:
+stop_reason/steps/turns/seconds/verdict). Transcript:
+`transcripts/cloud_w123.jsonl`.
+
+| Task | Result | Steps | Time | Notes |
+|---|---|---|---|---|
+| W1 Calc 15+27 | PASS | 2 | 32s | `open` + one 7-click `batch` |
+| W2 Finder→Downloads | PASS | 1 | 28s | single sidebar ref click |
+| W3 Safari new tab | PASS | 8 | 119s | recovered from 5 failed calls |
+
+vs local actors: ShowUI fixated on W1, LFM3 brains couldn't plan, W2 hit
+the judge false-positive, W3 died mid-task. The frontier cloud brain
+went 3/3 — the planning gap the 2Bs couldn't cross is real.
+
+W3's failure trail taught the sharpest boundary yet, now in the `press`
+tool description: **plain keys reach backgrounded apps
+(CGEventPostToPid), but cmd/ctrl/opt chords that fire menu shortcuts
+require frontmost** (agent-desktop `background_chord`, fails closed).
+agy burned 5 calls learning it, then routed through the File→New Tab
+menu item's AX ref — exactly the semantic path the description now
+recommends upfront. Also seen: `click` on elements without an
+advertised action fails closed (`supported_action`) — agents recover
+via fresh snapshot + `find`.
+
 ## The one-paragraph version
 
 We're building a local-first GUI agent for macOS: small models perceive, decide,

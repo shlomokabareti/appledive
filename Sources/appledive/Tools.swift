@@ -954,7 +954,7 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "press",
-            description: "Send a key combo: return, escape, tab, cmd+c, shift+tab, ... Scoped to an app when given (keys reach its process without focusing it). Destructive combos need force=true.",
+            description: "Send a key combo: return, escape, tab, cmd+c, shift+tab, ... Scoped to an app when given. Plain keys reach a backgrounded app's process; cmd/ctrl/opt chords that fire menu shortcuts (e.g. cmd+t) require the app frontmost and will fail — use the menu item's AX ref instead. Destructive combos need force=true.",
             inputSchema: schema([
                 "combo": prop("string", "Key combo, e.g. \"return\", \"escape\", \"cmd+c\", \"shift+tab\""),
                 "app": appProp,
