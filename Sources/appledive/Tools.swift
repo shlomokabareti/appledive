@@ -365,6 +365,7 @@ private let maxSideProp = prop("integer", "Downscale longest edge to N pixels (d
 // MARK: - Registration
 
 func registerTools(on server: Server) async {
+    let cloud = Policy.cloudMode
 
     // MARK: read-only primitives
 
@@ -378,22 +379,27 @@ func registerTools(on server: Server) async {
     ) { _, ctx in
         let ad = try await Desktop.json(["status"], timeout: 10)
         let adData = ad["data"] ?? ad
-        let fmOK = await Eyes.isAvailable()
-        let fmLine = fmOK ? "available (\(await Eyes.modelName()))" : await Eyes.unavailableReason()
+        let cloud = Policy.cloudMode
+        let fmLine = cloud ? "disabled (cloud mode)"
+            : (await Eyes.isAvailable()
+                ? "available (\(await Eyes.modelName()))"
+                : await Eyes.unavailableReason())
         let d1Base = ProcessInfo.processInfo.environment["APPLEDIVE_D1_URL"]
             ?? "http://127.0.0.1:8095"
         var d1Req = URLRequest(url: URL(string: d1Base + "/health")!)
         d1Req.timeoutInterval = 1.5
-        let d1Line = (try? await URLSession.shared.data(for: d1Req)) != nil
-            ? "up (\(d1Base))" : "down — judge unavailable (start llama-server d1-2B)"
+        let d1Line = cloud ? "disabled (cloud mode)"
+            : ((try? await URLSession.shared.data(for: d1Req)) != nil
+                ? "up (\(d1Base))" : "down — judge unavailable (start llama-server d1-2B)")
         let cfg = Policy.loadConfig()
         let client = ctx.clientInfo?.name ?? "unknown"
         return ok("""
         client: \(client)
+        mode: \(cloud ? "cloud — local models disabled (APPLEDIVE_CLOUD=1)" : "local")
         agent-desktop: \(jsonText(adData))
 
         eyes (fm / Foundation Models): \(fmLine)
-        grounder (LFM3-VL-2B-ComputerUse): \(Grounder.isConfigured() ? "configured (CoreAI llm-server, lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL or export a CoreAI bundle")
+        grounder (LFM3-VL-2B-ComputerUse): \(cloud ? "disabled (cloud mode)" : (Grounder.isConfigured() ? "configured (CoreAI llm-server, lazy-spawn)" : "not configured — set APPLEDIVE_GROUND_URL or export a CoreAI bundle"))
         decision (d1-2B): \(d1Line)
         policy: global=\(Policy.globalMode.rawValue), headed=\(Policy.headedEnabled), \
         allowApps=\(cfg.allowApps?.joined(separator: ",") ?? "*"), \
@@ -418,11 +424,13 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "look",
-            description: "Screenshot the screen or one app's window; returns the image plus optional on-device answer to `question`. Images are downscaled to maxSide px (default 1600) — coordinates in the image map to window points via the reported scale.",
+            description: cloud
+                ? "Screenshot the screen or one app's window; returns the image. Images are downscaled to maxSide px (default 1600) — coordinates in the image map to window points via the reported scale. Cloud mode: no on-device answers — inspect the image yourself."
+                : "Screenshot the screen or one app's window; returns the image plus optional on-device answer to `question`. Images are downscaled to maxSide px (default 1600) — coordinates in the image map to window points via the reported scale.",
             inputSchema: schema([
                 "app": appProp,
                 "screen": prop("integer", "Display index (0 = primary). Ignored when app is set."),
-                "question": prop("string", "Optional question about the screenshot, answered on-device."),
+                "question": prop("string", cloud ? "Ignored in cloud mode — inspect the image yourself" : "Optional question about the screenshot, answered on-device."),
                 "maxSide": maxSideProp,
             ])
         ),
@@ -454,13 +462,17 @@ func registerTools(on server: Server) async {
         ]
 
         if let question = args.question {
-            do {
-                let answer = try await Eyes.ask(question, imagePath: shot.path)
-                content.append(.text("on-device answer: \(answer)"))
-            } catch {
-                content.append(.text("on-device answer unavailable: \(error.localizedDescription)"))
+            if Policy.cloudMode {
+                content.append(.text("note: on-device answers disabled in cloud mode — inspect the image yourself"))
+            } else {
+                do {
+                    let answer = try await Eyes.ask(question, imagePath: shot.path)
+                    content.append(.text("on-device answer: \(answer)"))
+                } catch {
+                    content.append(.text("on-device answer unavailable: \(error.localizedDescription)"))
+                }
             }
-        } else if !(await Eyes.isAvailable()) {
+        } else if !Policy.cloudMode, !(await Eyes.isAvailable()) {
             content.append(.text("note: on-device eyes offline — \(await Eyes.unavailableReason())"))
         }
         return CallTool.Result(content: content)
@@ -639,25 +651,28 @@ func registerTools(on server: Server) async {
             description: """
             Find a UI element by description — does NOT click. Cascade: AX tree
             fuzzy-match (returns a usable `ref`) → on-device OCR text match →
-            optional local specialist VLM (`model=true`, LFM3-VL-2B-ComputerUse
-            via CoreAI llm-server — benchmark 83% @ ~2s). Returns
-            window-relative points.
+            \(cloud ? "(cloud mode: no local VLM — use `look` and ground it yourself)" : "optional local specialist VLM (`model=true`, LFM3-VL-2B-ComputerUse via CoreAI llm-server — benchmark 83% @ ~2s)").
+            Returns window-relative points.
             """,
             inputSchema: schema([
                 "app": appProp,
                 "target": prop("string", "Natural-language description, e.g. \"the Sign in button\""),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Also try local specialist VLM grounding as last resort (LFM3-VL-2B via CoreAI, ~2s)"),
+                "model": prop("boolean", cloud ? "Ignored in cloud mode (no local models)" : "Also try local specialist VLM grounding as last resort (LFM3-VL-2B via CoreAI, ~2s)"),
             ], required: ["app", "target"])
         ),
         arguments: LocateArgs.self
     ) { args, _ in
+        let modelAsked = args.model == true
         let (hit, hints) = try await Locate.find(
             app: args.app, target: args.target,
-            maxSide: args.maxSide ?? 1600, useModel: args.model == true
+            maxSide: args.maxSide ?? 1600, useModel: modelAsked && !cloud
         )
         guard let hit else {
             var msg = "could not locate \"\(args.target)\" in \(args.app) via AX tree or OCR"
+            if modelAsked && cloud {
+                msg += " — model grounding disabled in cloud mode; try `look` and pick coordinates yourself"
+            }
             if !hints.isEmpty { msg += "\nnear misses:\n- " + hints.joined(separator: "\n- ") }
             return fail(msg)
         }
@@ -670,6 +685,9 @@ func registerTools(on server: Server) async {
         ]
         if let ref = hit.ref { lines.append("ref: \(ref) — prefer click(ref:) over pixels") }
         if let wid = hit.windowId { lines.append("window: \(wid)") }
+        if modelAsked && cloud {
+            lines.append("note: model=true ignored in cloud mode — resolved via \(hit.via)")
+        }
         return ok(lines.joined(separator: "\n"))
     }
 
@@ -729,7 +747,7 @@ func registerTools(on server: Server) async {
                 "button": prop("string", "Mouse button for pixel clicks: left, right, middle"),
                 "double": prop("boolean", "Double-click"),
                 "maxSide": maxSideProp,
-                "model": prop("boolean", "Allow local specialist VLM grounding as last resort for target (LFM3-VL-2B via CoreAI)"),
+                "model": prop("boolean", cloud ? "Ignored in cloud mode (no local models)" : "Allow local specialist VLM grounding as last resort for target (LFM3-VL-2B via CoreAI)"),
             ])
         ),
         arguments: ClickArgs.self
@@ -764,12 +782,16 @@ func registerTools(on server: Server) async {
             var hitConf = 0.0
             var shotPath = ""
             if let target = args.target {
+                let modelAsked = args.model == true
                 let (hit, hints) = try await Locate.find(
                     app: app, target: target,
-                    maxSide: args.maxSide ?? 1600, useModel: args.model == true
+                    maxSide: args.maxSide ?? 1600, useModel: modelAsked && !cloud
                 )
                 guard let hit else {
                     var msg = "could not locate \"\(target)\" in \(app) via AX tree or OCR"
+                    if modelAsked && cloud {
+                        msg += " — model grounding disabled in cloud mode; try `look` and pick coordinates yourself"
+                    }
                     if !hints.isEmpty { msg += "\nnear misses:\n- " + hints.joined(separator: "\n- ") }
                     return fail(msg)
                 }
@@ -1130,7 +1152,9 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "decide",
-            description: "Ask the on-device model a question about what's on screen — private, free typed perception. Use for 'is X visible?', 'what does this dialog say?', 'which tab is active?'.",
+            description: cloud
+                ? "Disabled in cloud mode (APPLEDIVE_CLOUD=1) — no local models. Use `look` and answer from the image yourself."
+                : "Ask the on-device model a question about what's on screen — private, free typed perception. Use for 'is X visible?', 'what does this dialog say?', 'which tab is active?'.",
             inputSchema: schema([
                 "question": prop("string", "Question about the screen"),
                 "app": appProp,
@@ -1140,6 +1164,9 @@ func registerTools(on server: Server) async {
         ),
         arguments: DecideArgs.self
     ) { args, _ in
+        if cloud {
+            return fail("decide is disabled in cloud mode (APPLEDIVE_CLOUD=1) — no local models. Use `look` and answer from the image yourself.")
+        }
         let shot = try await Capture.screenshot(
             app: args.app, screen: args.screen, maxSide: args.maxSide ?? 1600
         )
@@ -1152,7 +1179,9 @@ func registerTools(on server: Server) async {
     await server.addTool(
         Tool(
             name: "judge",
-            description: """
+            description: cloud
+                ? "Disabled in cloud mode (APPLEDIVE_CLOUD=1) — no local models. Judge the state yourself from `state`/`look` output."
+                : """
             Ask the local decision model (Liquid d1-2B via /v1/systemone)
             typed questions about a state — one forward pass, calibrated
             probabilities, zero generated tokens. Question types served:
@@ -1181,6 +1210,9 @@ func registerTools(on server: Server) async {
         ),
         arguments: JudgeArgs.self
     ) { args, _ in
+        if cloud {
+            return fail("judge is disabled in cloud mode (APPLEDIVE_CLOUD=1) — no local models. Judge the state yourself from `state`/`look` output.")
+        }
         guard let qData = args.questions.data(using: .utf8),
               let questions = try? JSONSerialization.jsonObject(with: qData) as? [String: Any] else {
             return fail("questions must be a JSON object, e.g. {\"done\":{\"type\":\"noul\",\"instructions\":\"Is it done?\"}}")

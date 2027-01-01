@@ -84,6 +84,15 @@ enum Policy {
         ProcessInfo.processInfo.environment["APPLEDIVE_HEADED"] == "1"
     }
 
+    /// Cloud-agent mode (APPLEDIVE_CLOUD=1): the connected agent is a
+    /// cloud-hosted model doing its own reasoning and vision, so every
+    /// local-model leg is disabled — no fm, no CoreAI grounder spawn,
+    /// no d1 judge. Deterministic primitives (AX, OCR, screenshots,
+    /// actuation) are unaffected.
+    static var cloudMode: Bool {
+        ProcessInfo.processInfo.environment["APPLEDIVE_CLOUD"] == "1"
+    }
+
     /// Evaluate one policy layer for `app`. Fail-closed: when allowApps is
     /// configured, unknown apps are readonly.
     private static func evaluate(

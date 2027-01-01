@@ -11,10 +11,19 @@ func log(_ message: String) {
     FileHandle.standardError.write(Data("[appledive] \(message)\n".utf8))
 }
 
+let cloudMode = ProcessInfo.processInfo.environment["APPLEDIVE_CLOUD"] == "1"
+
 let server = Server(
     name: "appledive",
     version: "0.1.0",
-    instructions: """
+    instructions: cloudMode ? """
+    Local macOS computer-use layer for a cloud-hosted agent. See the screen \
+    (state/snapshot/find/look/ocr), act on it (click/type/press/scroll/open), \
+    all headless — never moves the user's cursor, focus, or keyboard. Prefer \
+    accessibility refs from snapshot/find over pixel clicks. You are the brain: \
+    use `look` screenshots and answer questions about them yourself. All local \
+    model tools (decide, judge, model=true grounding) are disabled.
+    """ : """
     Local macOS computer-use layer. See the screen (look/snapshot/find), \
     act on it (click/type/press/scroll/open), all headless — never moves the \
     user's cursor, focus, or keyboard. Prefer accessibility refs from \
@@ -25,7 +34,7 @@ let server = Server(
 
 await registerTools(on: server)
 
-log("serving on stdio (mode=\(Policy.globalMode.rawValue))")
+log("serving on stdio (mode=\(Policy.globalMode.rawValue)\(cloudMode ? ", cloud" : ""))")
 
 do {
     try await server.start(transport: StdioTransport())

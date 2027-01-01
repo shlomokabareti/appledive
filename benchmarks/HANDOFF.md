@@ -3,6 +3,29 @@
 Written before a machine restart. Everything below is measured, not assumed.
 Last commit before this file: `fa7771d` (agent-VLM benchmark + Calculator reset).
 
+## UPDATE 2026-01-01 — cloud-agent version landed
+
+Shlomo called the pivot: keep everything, but support a **cloud-model coding
+agent as the brain with zero local models**. Implemented as `APPLEDIVE_CLOUD=1`:
+
+- All local-model legs hard-disabled: `decide`, `judge`, `look?question`,
+  `locate`/`click model=true` (the last one matters — it would otherwise
+  lazy-spawn the multi-GB CoreAI llm-server). Clean errors/notes redirect the
+  agent to `state`/`look` + its own vision.
+- `status` reports `mode: cloud`; server `instructions` switch to
+  cloud-agent wording at startup.
+- Deterministic layer untouched: AX, Vision OCR, screenshots, actuation,
+  verify/journal/policy.
+- Wired and verified end-to-end: `agy mcp add --env APPLEDIVE_CLOUD=1
+  appledive <release-binary>`; agy (`antigravity-client`, gemini-helium-low)
+  called `status` and `state` correctly against the live screen.
+
+The local-model brain work below is preserved as the "local version" —
+benchmarks/, brains, and all optional legs still work when
+`APPLEDIVE_CLOUD` is unset. Open question for the cloud version: run the
+W-task suite with agy as the driver (same grading) to get the A/B against
+the local actors.
+
 ## The one-paragraph version
 
 We're building a local-first GUI agent for macOS: small models perceive, decide,

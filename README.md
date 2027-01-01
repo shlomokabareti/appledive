@@ -108,6 +108,36 @@ command = "/absolute/path/to/appledive/.build/release/appledive"
 **Devin / generic stdio MCP** — same shape: `command` = path to the binary,
 no args, stdio transport.
 
+**Antigravity (`agy`)**
+
+```bash
+agy mcp add --env APPLEDIVE_CLOUD=1 appledive /absolute/path/to/appledive/.build/release/appledive
+```
+
+## Cloud-agent mode (`APPLEDIVE_CLOUD=1`)
+
+The default deployment is "local": appledive's optional model legs (`fm`,
+the LFM3-VL CoreAI grounder, the d1-2B `judge`) are available to whichever
+agent connects. For a **cloud-hosted agent brain** — Antigravity, Devin,
+Claude Code — run with `APPLEDIVE_CLOUD=1` and *no local model can spawn*:
+
+- `decide` and `judge` return a clean error — the agent answers/judges from
+  `state`/`look` output itself.
+- `look`'s `question` param is ignored (image still returned).
+- `locate`/`click` `model=true` is ignored — AX → OCR only, with a hint to
+  ground from `look` pixels instead. This matters: `model=true` would
+  otherwise lazy-spawn a multi-GB `llm-server`.
+- `status` reports `mode: cloud` and skips all model probes.
+- Server `instructions` tell the agent it is the brain.
+
+Everything else is unchanged: AX tree, Vision OCR, screenshots, all
+actuation tools, verification, journal, and policy (per-agent rules still
+key on `clientInfo.name` — agy identifies as `antigravity-client`).
+
+The agent does its own grounding from `look` images — frontier multimodal
+models localize better than any local 2B grounder we measured, and it costs
+the agent tokens instead of RAM.
+
 ## Tools
 
 **Perception**
@@ -310,6 +340,7 @@ Env vars:
 | `APPLEDIVE_COREAI_BUNDLE` | auto | `.aimodel` bundle dir for the grounder |
 | `APPLEDIVE_VERIFY` | on | `0` disables before/after screen-change verification on mutations |
 | `APPLEDIVE_DEBUG` | unset | `1` logs verify-path diagnostics to stderr |
+| `APPLEDIVE_CLOUD` | unset | `1` disables all local-model legs (fm, CoreAI grounder, d1 judge) — for cloud-agent brains |
 
 ## Development
 
