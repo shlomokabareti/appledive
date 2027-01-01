@@ -418,6 +418,18 @@ private struct BatchArgs: Decodable, Sendable {
     var force: Bool?
 }
 
+private struct ListenArgs: Decodable, Sendable {
+    var timeoutMs: Int?
+    var silenceMs: Int?
+    var language: String?
+}
+
+private struct SpeakArgs: Decodable, Sendable {
+    var text: String
+    var rate: Double?
+    var voice: String?
+}
+
 // MARK: - Schema helpers
 
 private func prop(_ type: String, _ description: String? = nil) -> Value {
@@ -1846,6 +1858,52 @@ func registerTools(on server: Server) async {
                 }
             }
             return ok(jsonText(envelope["data"] ?? envelope))
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "listen",
+            description: "Listen on the microphone and return the transcript (on-device speech recognition). Blocks until you stop talking (silence endpointing) or timeoutMs hits. Use for voice input from the user. Requires the host app to declare speech-recognition and microphone usage descriptions — if it doesn't, this fails with an error naming the host and the missing key.",
+            inputSchema: schema([
+                "timeoutMs": prop("integer", "Max listen time in ms (default 15000, max 60000)"),
+                "silenceMs": prop("integer", "End the utterance after this much silence in ms (default 1200)"),
+                "language": prop("string", "BCP-47 locale e.g. \"en-US\" (default: system)"),
+            ])
+        ),
+        arguments: ListenArgs.self
+    ) { args, _ in
+        let timeout = TimeInterval(min(max(args.timeoutMs ?? 15_000, 1_000), 60_000)) / 1000
+        let silence = TimeInterval(min(max(args.silenceMs ?? 1_200, 300), 10_000)) / 1000
+        let locale = args.language.map { Locale(identifier: $0) }
+        do {
+            let text = try await Voice.listen(timeout: timeout,
+                                              silence: silence,
+                                              locale: locale)
+            return ok(text.isEmpty ? "(silence — nothing heard)" : text)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    await server.addTool(
+        Tool(
+            name: "speak",
+            description: "Speak text aloud via the system voice (on-device TTS, `/usr/bin/say`). Blocks until finished. Optional `voice` picks a system voice name (e.g. \"Samantha\", \"Alex\", \"Daniel\").",
+            inputSchema: schema([
+                "text": prop("string", "Text to speak"),
+                "rate": prop("number", "Speech rate 0.0–1.0 (default ≈0.5)"),
+                "voice": prop("string", "System voice name, e.g. \"Samantha\" or \"Alex\" (default: system)"),
+            ], required: ["text"])
+        ),
+        arguments: SpeakArgs.self
+    ) { args, _ in
+        do {
+            try await Voice.speak(args.text, voice: args.voice,
+                                  rate: args.rate)
+            return ok("spoke \(args.text.count) chars")
+        } catch {
+            return fail(error.localizedDescription)
         }
     }
 

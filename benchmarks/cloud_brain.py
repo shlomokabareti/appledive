@@ -206,7 +206,8 @@ def main():
                     help="W-task id; repeatable (default: all W)")
     ap.add_argument("--transcript",
                     default="benchmarks/transcripts/cloud_brain.jsonl")
-    ap.add_argument("--model", default=None, help="agy --model override")
+    ap.add_argument("--model", default="gemini-4-hydrogen-medium",
+                    help="agy --model (default: light tier)")
     ap.add_argument("--effort", default=None,
                     choices=["none", "low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--timeout", type=int, default=300,

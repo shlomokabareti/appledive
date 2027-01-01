@@ -10,7 +10,17 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "appledive",
-            dependencies: [.product(name: "MCP", package: "swift-sdk")]
+            dependencies: [.product(name: "MCP", package: "swift-sdk")],
+            // Embed Info.plist so TCC finds the mic/speech usage descriptions;
+            // without them the kernel kills the process on first voice call.
+            linkerSettings: [
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", "Sources/appledive/Info.plist",
+                ])
+            ]
         )
     ]
 )
